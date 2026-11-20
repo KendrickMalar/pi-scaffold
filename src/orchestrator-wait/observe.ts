@@ -11,7 +11,7 @@ export interface TabObs {
   gone: boolean;
   /** Scaffold body panes → agent_status: the recorded pane and the panes of the tab's stage tabs. */
   bodies: Record<string, string>;
-  /** Some pane in the tab's cleanup sockets is `working`. */
+  /** Some pane in the tab's cleanup sockets is `working` (on the tab's own socket: only in its cleanup spaces, if any). */
   working: boolean;
   /** A manager tab (`mgr-e<N>`) with an agent exists: `bodies` then holds only the manager's panes. */
   manager?: boolean;
@@ -75,7 +75,10 @@ export async function observe(targets: WaitTarget[], fleet: WaitFleet): Promise<
       }
     }
     const isWorking = (ps: PaneSnapshot[]) => ps.some(p => p.status === 'working');
-    const working = (t.box !== undefined && isWorking(own)) || t.cleanupSockets.some(s => isWorking(panes.get(s) ?? []));
+    // The tab's own socket may be shared by several Epics (one space each): count only this tab's spaces there.
+    const spaces = t.cleanupWorkspaces;
+    const scoped = (s: string, ps: PaneSnapshot[]) => (s === t.socket && spaces.length ? ps.filter(p => p.workspaceId !== undefined && spaces.includes(p.workspaceId)) : ps);
+    const working = (t.box !== undefined && isWorking(own)) || t.cleanupSockets.some(s => isWorking(scoped(s, panes.get(s) ?? [])));
     tabs.set(t.key, {gone, bodies, working, ...(managers.length ? {manager: true} : {})});
   }
   return {tabs, errors};

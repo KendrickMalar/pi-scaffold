@@ -143,3 +143,24 @@ test('observe reads each box once', async () => {
   await observe([boxTarget(), boxTarget({pane: 'w1:p2'}), boxTarget({box: 'web-e13-rust', socket: ''})], f);
   assert.deepEqual(f.boxReads.sort(), ['web-e12-rust', 'web-e13-rust']);
 });
+
+test('observe working ignores other spaces in the same session', async () => {
+  const f = new FakeReader();
+  f.panesBySocket.set('/s/a.sock', [pane({paneId: 'w3:p1', workspaceId: 'w3', status: 'working'}), pane({paneId: 'w2:p1', workspaceId: 'w2', status: 'idle'})]);
+  const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupWorkspaces: ['w2']})], f);
+  assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, false);
+});
+
+test('observe working sees its own space', async () => {
+  const f = new FakeReader();
+  f.panesBySocket.set('/s/a.sock', [pane({paneId: 'w2:p1', workspaceId: 'w2', status: 'working'})]);
+  const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupWorkspaces: ['w2']})], f);
+  assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, true);
+});
+
+test('observe working spans previous spaces', async () => {
+  const f = new FakeReader();
+  f.panesBySocket.set('/s/a.sock', [pane({paneId: 'w2:p1', workspaceId: 'w2', status: 'idle'}), pane({paneId: 'w3:p1', workspaceId: 'w3', status: 'working'})]);
+  const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupWorkspaces: ['w2', 'w3']})], f);
+  assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, true);
+});

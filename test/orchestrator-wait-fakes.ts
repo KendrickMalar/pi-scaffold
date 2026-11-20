@@ -16,11 +16,11 @@ export class FakeReader {
 export const pane = (o: Partial<PaneSnapshot>): PaneSnapshot => ({socket: '/s/a.sock', paneId: 'w1:p1', agent: 'claude', status: 'working', revision: 1, ...o});
 export const target = (o: Partial<WaitTarget> = {}): WaitTarget => {
   const socket = o.socket ?? '/s/a.sock', p = o.pane ?? 'w1:p1';
-  return {key: `${socket}|${p}`, label: 'Epic #12', socket, pane: p, epics: [12], status: 'running', cleanupSockets: [socket], ...o};
+  return {key: `${socket}|${p}`, label: 'Epic #12', socket, pane: p, epics: [12], status: 'running', cleanupSockets: [socket], cleanupWorkspaces: [], ...o};
 };
 
 export const boxTarget = (o: Partial<WaitTarget> = {}): WaitTarget => {
   const box = o.box ?? 'web-e12-rust', p = o.pane ?? 'w1:p1', socket = o.socket ?? '/s/h.sock';
-  return {key: `box:${box}|${p}`, label: `Epic #12 box ${box}`, socket, pane: p, box, epics: [12], status: 'running', cleanupSockets: socket ? [socket] : [], ...o};
+  return {key: `box:${box}|${p}`, label: `Epic #12 box ${box}`, socket, pane: p, box, epics: [12], status: 'running', cleanupSockets: socket ? [socket] : [], cleanupWorkspaces: [], ...o};
 };
 export const boxPane = (o: Partial<PaneSnapshot>): PaneSnapshot => pane({socket: 'box:web-e12-rust', ...o});

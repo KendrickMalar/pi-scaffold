@@ -168,6 +168,7 @@
 Epic ごとに箱の中へ scaffold-manager を置く運用のための変更です。manager は scaffold と同じ herdr セッションの長く動くタブ `mgr-e<Epic番号>`（同名があれば `-<4桁16進>`）で動き、工程のタブを見守ります。止まった工程への「続けて」と起こし直しは、今までどおり scaffold-watchdog が行います。
 
 - 通常のモード: タブのセッション（箱のタブは箱の中）に、label の全体が `^mgr-e<N>(-[0-9a-f]{4})?$`（`<N>` はそのタブの `epics` のどれか）のタブがあり、そこに agent がいれば、そのタブの本体は manager の agent だけです。工程のタブの agent の変化では起こしません。manager の agent が消えた、またはタブが消えたら、`Epic #12 <pane> gone` の1行で起こします。manager のタブが無ければ今までどおり（工程のタブが本体）です。片付け待ち（`cleanup_waiting`）の `working` の判定は今までどおり全 pane を見ます。
+- 片付け待ちの `working` は、状態ファイルの `workspace` があればその space だけで判定する（0.15.0。`previous` の同じセッションの `workspace` も含む。無ければ今までどおりセッション全体）。
 - manager のモード: `bin/scaffold-orchestrator-wait --manager <要約ファイル>`。要約ファイルは JSON で、少なくとも `epic`（整数）と `repo`（`owner/name`）を持ちます（読むだけ。記録は隣の `<要約ファイル>.wait.json` に書きます）。
   - 見る相手は、自分のセッション（`HERDR_SOCKET_PATH`、無ければ herdr の既定）の、label が工程のタブの規則（`(setup|spec|design|impl|verify)-e<epic>(-r[0-9]+)?(-[0-9a-f]{4})?`）に合うタブの agent です。自分の pane（`HERDR_PANE_ID`）は見ません。
   - 起こす変化は通常のモードと同じです（`blocked`・`idle`/`done`、工程のタブの本体が消えた、記録の無い新しいタブが最初から `blocked`）。manager の pane は固定の本体を持たないので、記録の無い「いない」だけの判定は使いません。

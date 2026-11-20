@@ -94,7 +94,7 @@ export function readSummary(text: string): {epic: number; repo: string} {
 /** Manager mode: the stage tabs of the summary's Epic in our own session, plus new watchdog log lines for it. */
 export async function waitForManagerChange(deps: ManagerDeps): Promise<WaitResult> {
   const who = readSummary(await readFile(deps.summaryPath, 'utf8'));
-  const target: WaitTarget = {key: `manager|${deps.socket}|${who.epic}`, label: `Epic #${who.epic}`, socket: deps.socket, pane: '', epics: [who.epic], status: 'running', cleanupSockets: []};
+  const target: WaitTarget = {key: `manager|${deps.socket}|${who.epic}`, label: `Epic #${who.epic}`, socket: deps.socket, pane: '', epics: [who.epic], status: 'running', cleanupSockets: [], cleanupWorkspaces: []};
   const saved = await readRecord(deps.recordPath);
   const record = saved.tabs;
   let mark = saved.watchdog;

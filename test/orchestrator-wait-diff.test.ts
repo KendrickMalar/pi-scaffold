@@ -4,7 +4,7 @@ import {diffTab} from '../src/orchestrator-wait/diff.js';
 import type {TabObs} from '../src/orchestrator-wait/observe.js';
 import type {WaitTarget} from '../src/orchestrator-wait/targets.js';
 
-const t = (o: Partial<WaitTarget> = {}): WaitTarget => ({key: '/s/a.sock|w1:p1', label: 'Epic #12', socket: '/s/a.sock', pane: 'w1:p1', epics: [12], status: 'running', cleanupSockets: ['/s/a.sock'], ...o});
+const t = (o: Partial<WaitTarget> = {}): WaitTarget => ({key: '/s/a.sock|w1:p1', label: 'Epic #12', socket: '/s/a.sock', pane: 'w1:p1', epics: [12], status: 'running', cleanupSockets: ['/s/a.sock'], cleanupWorkspaces: [], ...o});
 const obs = (bodies: Record<string, string>, o: Partial<TabObs> = {}): TabObs => ({gone: false, bodies, working: false, ...o});
 
 test('diffTab reports a body turning blocked', () => {
