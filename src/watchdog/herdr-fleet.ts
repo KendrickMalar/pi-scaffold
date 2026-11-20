@@ -4,7 +4,7 @@ import {execFile} from 'node:child_process';
 import {createHerdrCli, type HerdrPort} from '../handoff/herdr-client.js';
 import type {EpicObservation, Target} from './types.js';
 
-export interface PaneSnapshot { socket: string; paneId: string; agent?: string; status?: string; sessionValue?: string; revision: number; cwd?: string; tabId?: string; tabLabel?: string }
+export interface PaneSnapshot { socket: string; paneId: string; agent?: string; status?: string; sessionValue?: string; revision: number; cwd?: string; tabId?: string; tabLabel?: string; workspaceId?: string }
 export interface Fleet {
   sockets(): Promise<string[]>;
   panes(socket: string): Promise<PaneSnapshot[]>;
@@ -26,7 +26,7 @@ export function parsePaneList(socket: string, text: string): PaneSnapshot[] {
   if (!isRec(v) || !isRec(v.result) || !Array.isArray(v.result.panes)) throw new Error('herdr pane list returned unreadable output.');
   return v.result.panes.filter(isRec).filter(p => typeof p.pane_id === 'string' && typeof p.revision === 'number').map(p => {
     const session = isRec(p.agent_session) && typeof p.agent_session.value === 'string' ? p.agent_session.value : undefined;
-    return {socket, paneId: p.pane_id as string, ...(typeof p.agent === 'string' ? {agent: p.agent} : {}), ...(typeof p.agent_status === 'string' ? {status: p.agent_status} : {}), ...(session ? {sessionValue: session} : {}), revision: p.revision as number, ...(typeof p.cwd === 'string' ? {cwd: p.cwd} : {}), ...(typeof p.tab_id === 'string' ? {tabId: p.tab_id} : {})};
+    return {socket, paneId: p.pane_id as string, ...(typeof p.agent === 'string' ? {agent: p.agent} : {}), ...(typeof p.agent_status === 'string' ? {status: p.agent_status} : {}), ...(session ? {sessionValue: session} : {}), revision: p.revision as number, ...(typeof p.cwd === 'string' ? {cwd: p.cwd} : {}), ...(typeof p.tab_id === 'string' ? {tabId: p.tab_id} : {}), ...(typeof p.workspace_id === 'string' ? {workspaceId: p.workspace_id} : {})};
   });
 }
 

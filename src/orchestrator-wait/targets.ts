@@ -16,6 +16,9 @@ export interface WaitTarget {
   status: WaitTabStatus;
   /** The tab's socket first, then every previous socket; no duplicates. */
   cleanupSockets: string[];
+  /** The tab's herdr workspace (space) first, then the spaces of its `previous` entries on the same socket; no
+   *  duplicates. Non-empty: only these spaces of the tab's socket count for the cleanup `working` check. */
+  cleanupWorkspaces: string[];
 }
 export interface Targets { targets: WaitTarget[]; errors: string[] }
 
@@ -38,13 +41,17 @@ export function readTargets(text: string): Targets {
     if (box && !BOX_NAME.some(re => re.test(box))) { errors.push(`box name rejected: ${box}`); continue; }
     const epics = Array.isArray(t.epics) ? t.epics.filter((n): n is number => Number.isInteger(n)) : [];
     const previous = Array.isArray(t.previous) ? t.previous.filter(isRec).map(p => str(p.socket)).filter((s): s is string => !!s) : [];
-    const name = epics.length ? `Epic ${epics.map(n => `#${n}`).join(' ')}` : `terminal ${str(t.terminal) ?? '?'}`;
+    const workspace = str(t.workspace);
+    const prevSpaces = Array.isArray(t.previous)
+      ? t.previous.filter(isRec).filter(p => !str(p.socket) || str(p.socket) === socket).map(p => str(p.workspace)).filter((w): w is string => !!w) : [];
+    const name = epics.length ? `Epic ${epics.map(n => `#${n}`).join(' ')}` : workspace ? `space ${workspace}` : `terminal ${str(t.terminal) ?? '?'}`;
     targets.push({
       key: box ? `box:${box}|${pane}` : `${socket}|${pane}`,
       label: box ? `${name} box ${box}` : name,
       socket: socket ?? '', pane, epics, status: t.status as WaitTabStatus,
       ...(box ? {box} : {}),
       cleanupSockets: [...new Set([...(socket ? [socket] : []), ...previous])],
+      cleanupWorkspaces: workspace ? [...new Set([workspace, ...prevSpaces])] : [],
     });
   }
   return {targets, errors};

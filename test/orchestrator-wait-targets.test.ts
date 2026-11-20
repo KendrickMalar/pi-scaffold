@@ -73,3 +73,23 @@ test('readTargets throws on broken JSON', () => {
   assert.throws(() => readTargets('{'));
   assert.throws(() => readTargets(JSON.stringify({tabs: 3})));
 });
+
+test('readTargets collects cleanupWorkspaces', () => {
+  const r = readTargets(state([tab({status: 'cleanup_waiting', pane: 'w2:p1', workspace: 'w2', previous: [{pane: 'w3:p1', workspace: 'w3'}, {socket: '/s/b.sock', pane: 'w1:p1', workspace: 'w9'}]})]));
+  assert.deepEqual(r.targets[0]!.cleanupWorkspaces, ['w2', 'w3']);
+});
+
+test('readTargets without workspace keeps cleanupWorkspaces empty', () => {
+  const r = readTargets(state([tab({status: 'cleanup_waiting'})]));
+  assert.deepEqual(r.targets[0]!.cleanupWorkspaces, []);
+});
+
+test('readTargets labels an epic-less space tab', () => {
+  const r = readTargets(state([tab({epics: [], workspace: 'w4'})]));
+  assert.equal(r.targets[0]!.label, 'space w4');
+});
+
+test('readTargets keeps cleanupWorkspaces empty when only a previous entry has a workspace', () => {
+  const r = readTargets(state([tab({status: 'cleanup_waiting', previous: [{pane: 'w3:p1', workspace: 'w3'}]})]));
+  assert.deepEqual(r.targets[0]!.cleanupWorkspaces, []);
+});
