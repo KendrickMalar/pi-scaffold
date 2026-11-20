@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createStrictReader} from '../src/orchestrator-wait/herdr.js';
+import {parsePaneList} from '../src/watchdog/herdr-fleet.js';
 
 const PANES = '{"result":{"panes":[{"pane_id":"w2:p1","revision":1,"agent":"claude","agent_status":"working","tab_id":"w2:t1"}]}}';
 const TABS = '{"result":{"tabs":[{"tab_id":"w2:t1","label":"design-e12"}]}}';
@@ -26,4 +27,10 @@ test('createStrictReader passes the socket to herdr', async () => {
   assert.deepEqual(await r.sockets(), ['/s/a.sock']);
   await r.panes('/s/b.sock');
   assert.deepEqual(seen, [undefined, '/s/b.sock', '/s/b.sock']);
+});
+
+test('parsePaneList reads workspace_id', () => {
+  const panes = parsePaneList('/s/a.sock', '{"result":{"panes":[{"pane_id":"w2:p1","revision":0,"workspace_id":"w2"},{"pane_id":"w1:p1","revision":0}]}}');
+  assert.equal(panes[0]?.workspaceId, 'w2');
+  assert.deepEqual(panes.map(p => 'workspaceId' in p), [true, false]);
 });
