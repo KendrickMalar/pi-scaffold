@@ -51,7 +51,7 @@ export function readTargets(text: string): Targets {
       socket: socket ?? '', pane, epics, status: t.status as WaitTabStatus,
       ...(box ? {box} : {}),
       cleanupSockets: [...new Set([...(socket ? [socket] : []), ...previous])],
-      cleanupWorkspaces: [...new Set([...(workspace ? [workspace] : []), ...prevSpaces])],
+      cleanupWorkspaces: workspace ? [...new Set([workspace, ...prevSpaces])] : [],
     });
   }
   return {targets, errors};

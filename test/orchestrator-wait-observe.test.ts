@@ -164,3 +164,18 @@ test('observe working spans previous spaces', async () => {
   const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupWorkspaces: ['w2', 'w3']})], f);
   assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, true);
 });
+
+test('observe working scoped to a space still sees an old previous socket whole', async () => {
+  const f = new FakeReader();
+  f.panesBySocket.set('/s/a.sock', [pane({paneId: 'w2:p1', workspaceId: 'w2', status: 'idle'})]);
+  f.panesBySocket.set('/s/old.sock', [pane({socket: '/s/old.sock', paneId: 'w7:p1', workspaceId: 'w7', status: 'working'})]);
+  const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupSockets: ['/s/a.sock', '/s/old.sock'], cleanupWorkspaces: ['w2']})], f);
+  assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, true);
+});
+
+test('observe working scoped to a space ignores a working pane with no workspaceId on its own socket', async () => {
+  const f = new FakeReader();
+  f.panesBySocket.set('/s/a.sock', [pane({paneId: 'w2:p1', workspaceId: 'w2', status: 'idle'}), pane({paneId: 'w5:p1', status: 'working'})]);
+  const o = await observe([target({pane: 'w2:p1', status: 'cleanup_waiting', cleanupWorkspaces: ['w2']})], f);
+  assert.equal(o.tabs.get('/s/a.sock|w2:p1')!.working, false);
+});

@@ -88,3 +88,8 @@ test('readTargets labels an epic-less space tab', () => {
   const r = readTargets(state([tab({epics: [], workspace: 'w4'})]));
   assert.equal(r.targets[0]!.label, 'space w4');
 });
+
+test('readTargets keeps cleanupWorkspaces empty when only a previous entry has a workspace', () => {
+  const r = readTargets(state([tab({status: 'cleanup_waiting', previous: [{pane: 'w3:p1', workspace: 'w3'}]})]));
+  assert.deepEqual(r.targets[0]!.cleanupWorkspaces, []);
+});
