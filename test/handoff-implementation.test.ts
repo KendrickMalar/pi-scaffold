@@ -289,9 +289,9 @@ test('time spent on the preconditions does not use up the handoff step budget', 
 test('a step that runs past the handoff budget still pauses and resumes with the same operationId', async t => {
   let clock = 0;
   const gh = world(), tool = createFakeKecOrbTool();
+  const {h} = await harness(t, gh, tool, {budgetMs: 60_000, now: () => clock}); // harness() installs the receiver as tool.onSpawn
   const base = tool.onSpawn!;
   tool.onSpawn = async (a, s) => { clock += 70_000; await base(a, s); };
-  const {h} = await harness(t, gh, tool, {budgetMs: 60_000, now: () => clock});
   const first = await h.invoke();
   assert.equal(first.r.status, 'partial');
   assert.ok(first.r.problems.some(p => p.code === 'CALL_BUDGET_EXHAUSTED'));

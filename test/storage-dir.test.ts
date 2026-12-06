@@ -36,7 +36,7 @@ const Registry = WatchRegistry as unknown as new (agentDir: string, scaffoldDir?
 const loadPolicy = loadOwnerPolicy as (agentDir: string, scaffoldDir?: string) => ReturnType<typeof loadOwnerPolicy>;
 const policy: OwnerPolicy = {version: 1, repos: {'example/demo': {authMode: 'file-backed', models: []}}};
 const profile = (id = 'developer') => ({type: 'custom', customType: 'startup-profile-state', data: {version: 1, id, label: id, instructions: '合成の開発指示'}});
-const entry = (paneId = 'w9:p2', owner = 'parent'): WatchEntry => ({ownerSessionId: owner, paneId, tabId: 'w9:t2', workspaceId: 'w9', targetSessionId: `s-${paneId}`, cwd: '/synthetic/repo', repo: 'example/demo', epicIssue: 10, targetStage: 'specification', addedAt: '2026-10-12T00:00:00.000Z'});
+const entry = (name = 'w9-p2', owner = 'parent'): WatchEntry => ({ownerSessionId: owner, fqn: `sovereign.test-mac.host.${name}`, targetSessionId: `s-${name}`, cwd: '/synthetic/repo', repo: 'example/demo', epicIssue: 10, targetStage: 'specification', addedAt: '2026-10-12T00:00:00.000Z'});
 type Cleanup = {after(fn: () => Promise<void>): void};
 async function fixture(t: Cleanup) {
   const base = join(process.cwd(), '.task-artifacts', 'tmp');
@@ -154,7 +154,7 @@ test('uncreated explicit watch ledger emits no warning and another owner watch i
   assert.deepEqual(await r.load(), {records: [], corrupt: false});
   await watcher.resume(); await watcher.tick();
   assert.deepEqual(notices, []); assert.equal(watcher.active, false);
-  await r.upsert(entry('w9:p3', 'other-owner'));
+  await r.upsert(entry('w9-p3', 'other-owner'));
   const before = await readFile(r.path);
   await watcher.tick();
   assert.deepEqual(await readFile(r.path), before); assert.deepEqual(tool.calls, []); assert.deepEqual(notices, []);
@@ -179,7 +179,7 @@ for (const refusal of ['file-symlink', 'state-symlink', 'root-symlink', 'file-mo
     const link = beforeStat.isSymbolicLink() ? await readlink(file) : undefined;
     const r = new Registry(f.agentDir, root);
     // Each mutation must reject; checking after each prevents a destructive first mutation being hidden.
-    for (const mutate of [() => r.upsert(entry('w9:p8')), () => r.update({entry: entry(), progress: {...INITIAL_PROGRESS, retryCount: 9}}), () => r.remove(entry())]) {
+    for (const mutate of [() => r.upsert(entry('w9-p8')), () => r.update({entry: entry(), progress: {...INITIAL_PROGRESS, retryCount: 9}}), () => r.remove(entry())]) {
       await assert.rejects(mutate, `${refusal}: FS refusal must not be renamed as corruption`);
       assert.deepEqual(await readdir(state), beforeNames);
       assert.equal((await lstat(file)).ino, beforeStat.ino);
@@ -192,14 +192,14 @@ for (const refusal of ['file-symlink', 'state-symlink', 'root-symlink', 'file-mo
 test('true malformed watch record is quarantined while good records and retryCount survive at scaffoldDir', async t => {
   const f = await fixture(t), r = new Registry(f.agentDir, f.scaffoldDir);
   await mkdir(dirname(r.path), {recursive: true, mode: 0o700});
-  const original = JSON.stringify({version: 1, watches: [{entry: entry(), progress: {...INITIAL_PROGRESS, retryCount: 2}}, {entry: {paneId: 3}}]});
+  const original = JSON.stringify({version: 1, watches: [{entry: entry(), progress: {...INITIAL_PROGRESS, retryCount: 2}}, {entry: {fqn: 3}}]});
   await writeFile(r.path, original, {mode: 0o600});
-  await r.upsert(entry('w9:p3'));
+  await r.upsert(entry('w9-p3'));
   const names = (await readdir(dirname(r.path))).filter(n => n.startsWith('watches.json.corrupt-'));
   assert.equal(names.length, 1);
   assert.equal(await readFile(join(dirname(r.path), names[0]!), 'utf8'), original);
   const loaded = await r.load(); assert.equal(loaded.corrupt, false);
-  assert.equal(loaded.records.find(r => r.entry.paneId === 'w9:p2')?.progress.retryCount, 2);
+  assert.equal(loaded.records.find(r => r.entry.fqn === 'sovereign.test-mac.host.w9-p2')?.progress.retryCount, 2);
   assert.equal(r.path, join(f.scaffoldDir, 'state', 'watches.json'));
 });
 
@@ -287,7 +287,7 @@ test('legacy registry also refuses insecure FS without renaming the original', a
   const original = JSON.stringify({version: 1, watches: [{entry: entry(), progress: INITIAL_PROGRESS}]});
   await writeFile(r.path, original, {mode: 0o644});
   const names = await readdir(dirname(r.path));
-  await assert.rejects(() => r.upsert(entry('w9:p3')), 'INSECURE_MODE must not be treated as corruption');
+  await assert.rejects(() => r.upsert(entry('w9-p3')), 'INSECURE_MODE must not be treated as corruption');
   assert.deepEqual(await readdir(dirname(r.path)), names);
   assert.equal(await readFile(r.path, 'utf8'), original);
 });
