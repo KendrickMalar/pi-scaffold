@@ -4,8 +4,16 @@ import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {discoverTargets} from '../src/watchdog/discover.js';
-import {findSuccessor, matchPane, parseEpic, parsePaneList, parseSessionList, parseTabList, sessionCreatedAt, type PaneSnapshot} from '../src/watchdog/herdr-fleet.js';
+import {createToolFleet, type Fleet} from '../src/watchdog/fleet.js';
 import type {Target} from '../src/watchdog/types.js';
+import type {NameEntry} from '../src/handoff/kec-orb-tool-client.js';
+import {createFakeKecOrbTool} from './helpers/fake-kec-orb-tool.js';
+
+// 先行テスト（F005-T4）。偽のポート（kec-orb-tool）だけを使う。herdr は呼ばない。
+// 期待: discoverTargets(roots, now, fleet) は Target[]。Target.key は fqn。repo は未定なら undefined。
+
+const HOST_FQN = 'sovereign.alps.host.impl-e7';
+const NOW = Date.parse('2026-10-18T01:00:00.000Z');
 
 async function scaffoldDir(t: {after(fn: () => Promise<void>): void}) {
   const dir = await mkdtemp(join(tmpdir(), 'watchdog-discover-'));
@@ -20,153 +28,118 @@ async function handoff(dir: string, op: string, packet: Record<string, unknown>,
 }
 const packet = (o: Record<string, unknown> = {}) => ({version: 1, repo: 'example/demo', epicIssue: 7, sourceStage: 'basic-design', targetStage: 'implementation', cwd: '/repo', ...o});
 const ready = (sessionId: string, at = '2026-10-18T00:00:00.000Z', extra: Record<string, unknown> = {}) => ({version: 1, phase: 'receiver-ready', sessionId, at, ...extra});
-const NOW = Date.parse('2026-10-18T01:00:00.000Z');
+const sov = (fqn: string): NameEntry => ({fqn, kind: 'sovereign', leaf: fqn.slice(fqn.lastIndexOf('.') + 1)});
+function fleetWith(names: NameEntry[] | Error = []): Fleet {
+  const port = createFakeKecOrbTool();
+  port.names = names;
+  return createToolFleet(port);
+}
+const byFqn = (a: Target, b: Target) => a.fqn.localeCompare(b.fqn);
 
-test('discover: a handoff with a ready receiver becomes a target, with its owner from the watch registry', async t => {
+test('discover: a handoff with a ready receiver becomes a target keyed by its fqn, owned by the watch registry', async t => {
   const dir = await scaffoldDir(t);
-  await handoff(dir, 'op1', packet(), ready('s1'));
-  await handoff(dir, 'op2', packet({targetStage: 'verification'})); // receiver never got ready: nothing to watch
+  await handoff(dir, 'op1', packet(), ready('s1', undefined, {fqn: HOST_FQN}));
+  await handoff(dir, 'op2', packet({targetStage: 'verification'})); // no ready.json: nothing to watch
   await mkdir(join(dir, 'state'), {recursive: true});
   await writeFile(join(dir, 'state', 'watches.json'), JSON.stringify({version: 1, watches: [{entry: {targetSessionId: 's1', ownerSessionId: 'o1'}, progress: {}}]}));
-  const targets = await discoverTargets([{dir, agent: 'pi'}], NOW);
-  assert.deepEqual(targets, [{key: 's1', agent: 'pi', repo: 'example/demo', epicIssue: 7, targetStage: 'implementation', cwd: '/repo', sessionId: 's1', handoffAt: Date.parse('2026-10-18T00:00:00.000Z'), ownerSessionId: 'o1'} satisfies Target]);
+  const targets = await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith());
+  assert.deepEqual(targets, [{
+    key: HOST_FQN, fqn: HOST_FQN, agent: 'pi', repo: 'example/demo', epicIssue: 7, targetStage: 'implementation', cwd: '/repo',
+    sessionId: 's1', handoffAt: Date.parse('2026-10-18T00:00:00.000Z'), ownerSessionId: 'o1',
+  } satisfies Target]);
+});
+
+test('discover: a ready.json whose fqn is null takes the one sovereign name of its stage and Epic', async t => {
+  const dir = await scaffoldDir(t);
+  await handoff(dir, 'op1', packet(), ready('s1', undefined, {fqn: null}));
+  const targets = await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith([sov('sovereign.alps.host.impl-e7'), sov('sovereign.alps.host.design-e7')]));
+  assert.deepEqual(targets.map(x => [x.fqn, x.key, x.targetStage]), [['sovereign.alps.host.impl-e7', 'sovereign.alps.host.impl-e7', 'implementation']]);
+});
+
+test('discover: a ready.json with no fqn and no matching sovereign name is not observed', async t => {
+  const dir = await scaffoldDir(t);
+  await handoff(dir, 'op1', packet(), ready('s1'));
+  assert.deepEqual(await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith([sov('sovereign.alps.host.design-e7')])), []);
+});
+
+test('discover: a ready.json with no fqn and several matching sovereign names is not guessed (decision to confirm)', async t => {
+  const dir = await scaffoldDir(t);
+  await handoff(dir, 'op1', packet(), ready('s1'));
+  const names = [sov('sovereign.alps.host.impl-e7'), sov('sovereign.alps.s5f1.impl-e7-r2-ab12')];
+  assert.deepEqual(await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith(names)), []);
+});
+
+test('discover: a sovereign name of a stage with no handoff record becomes a target with no repo; its Epic and stage come from the name', async t => {
+  const dir = await scaffoldDir(t);
+  const found = await discoverTargets([{dir, agent: 'claude'}], NOW, fleetWith([
+    sov('sovereign.alps.host.impl-e7'),
+    sov('sovereign.alps.s5f1-impl.design-e12-r2'),
+  ]));
+  assert.deepEqual(found.sort(byFqn).map(x => [x.fqn, x.key, x.repo, x.epicIssue, x.targetStage]), [
+    ['sovereign.alps.host.impl-e7', 'sovereign.alps.host.impl-e7', undefined, 7, 'implementation'],
+    ['sovereign.alps.s5f1-impl.design-e12-r2', 'sovereign.alps.s5f1-impl.design-e12-r2', undefined, 12, 'basic-design'],
+  ]);
+});
+
+test('discover: names are read as sovereign only, and the leaf must match the exact stage pattern', async t => {
+  const dir = await scaffoldDir(t);
+  const names: NameEntry[] = [
+    {fqn: 'oracle.x.impl-e8', kind: 'oracle', leaf: 'impl-e8'},
+    {fqn: 'human.kuno', kind: 'human', leaf: 'kuno'},
+    sov('sovereign.alps.host.impl-e7-x'),
+    sov('sovereign.alps.host.impl-7'),
+    sov('sovereign.alps.host.implement-e7'),
+    sov('sovereign.alps.host.impl-e7-r'),
+    sov('sovereign.alps.host.impl-e7-9a0'),
+    sov('sovereign.alps.host.spec-e9-ab12'),
+    sov('sovereign.alps.host.verify-e3-r1-9a0b'),
+  ];
+  const found = await discoverTargets([{dir, agent: 'claude'}], NOW, fleetWith(names));
+  assert.deepEqual(found.sort(byFqn).map(x => [x.fqn, x.targetStage, x.epicIssue]), [
+    ['sovereign.alps.host.spec-e9-ab12', 'specification', 9],
+    ['sovereign.alps.host.verify-e3-r1-9a0b', 'verification', 3],
+  ]);
+});
+
+test('discover: a name listing that fails keeps the handoff targets', async t => {
+  const dir = await scaffoldDir(t);
+  await handoff(dir, 'op1', packet(), ready('s1', undefined, {fqn: HOST_FQN}));
+  const targets = await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith(new Error('name list refused')));
+  assert.deepEqual(targets.map(x => x.fqn), [HOST_FQN]);
+});
+
+test('discover: a stage found both by handoff record and by name is one target, the record wins', async t => {
+  const dir = await scaffoldDir(t);
+  await handoff(dir, 'op1', packet(), ready('s1', undefined, {fqn: HOST_FQN}));
+  const targets = await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith([sov(HOST_FQN)]));
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0]?.repo, 'example/demo');
+  assert.equal(targets[0]?.sessionId, 's1');
 });
 
 test('discover: a pi scaffold dir under ~/.pi/agent* gives its targets that agent directory', async t => {
   const home = await scaffoldDir(t), dir = join(home, '.pi', 'agent-rbx', 'deterministic-scaffold');
-  await handoff(dir, 'op1', packet(), ready('s1'));
-  const [pi] = await discoverTargets([{dir, agent: 'pi'}], NOW);
+  await handoff(dir, 'op1', packet(), ready('s1', undefined, {fqn: HOST_FQN}));
+  const [pi] = await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith());
   assert.equal(pi?.agentDir, join(home, '.pi', 'agent-rbx'));
-  const [claude] = await discoverTargets([{dir, agent: 'claude'}], NOW);
+  const [claude] = await discoverTargets([{dir, agent: 'claude'}], NOW, fleetWith());
   assert.equal(claude?.agentDir, undefined);
-});
-
-test('discover: the handoff tab tag comes from the receipt nonce, as the sender labels the tab', async t => {
-  const dir = await scaffoldDir(t);
-  await handoff(dir, 'op1', packet(), ready('s1', undefined, {nonceSha256: '7d019e3f8e78322daa4abb8fdbfc19022cf3fd89cb98a0b3a7e99ac709fc69d1'}));
-  const [target] = await discoverTargets([{dir, agent: 'pi'}], NOW);
-  assert.equal(target?.tabTag, 'scaffold-7d019e3f8e78');
 });
 
 test('discover: a non-default scaffold Profile is kept; developer and unknown ids are not', async t => {
   const dir = await scaffoldDir(t);
-  await handoff(dir, 'op1', packet({profileId: 'roblox-game'}), ready('s1'));
-  await handoff(dir, 'op2', packet({profileId: 'developer', targetStage: 'verification'}), ready('s2'));
-  await handoff(dir, 'op3', packet({profileId: 'evil; rm -rf ~', targetStage: 'specification'}), ready('s3'));
-  const byKey = new Map((await discoverTargets([{dir, agent: 'pi'}], NOW)).map(x => [x.key, x.profileId]));
+  await handoff(dir, 'op1', packet({profileId: 'roblox-game'}), ready('s1', undefined, {fqn: 'sovereign.alps.host.impl-e7'}));
+  await handoff(dir, 'op2', packet({profileId: 'developer', targetStage: 'verification', epicIssue: 8}), ready('s2', undefined, {fqn: 'sovereign.alps.host.verify-e8'}));
+  await handoff(dir, 'op3', packet({profileId: 'evil; rm -rf ~', targetStage: 'specification', epicIssue: 9}), ready('s3', undefined, {fqn: 'sovereign.alps.host.spec-e9'}));
+  const byKey = new Map((await discoverTargets([{dir, agent: 'pi'}], NOW, fleetWith())).map(x => [x.sessionId, x.profileId]));
   assert.deepEqual([...byKey.entries()].sort(), [['s1', 'roblox-game'], ['s2', undefined], ['s3', undefined]]);
 });
 
-test('discover: malformed records, unknown stages and old handoffs are skipped; a missing root is empty', async t => {
+test('discover: malformed records, unknown stages and handoffs older than 14 days are skipped; a missing root is empty', async t => {
   const dir = await scaffoldDir(t);
-  await handoff(dir, 'op1', packet({targetStage: 'completed'}), ready('s1'));
-  await handoff(dir, 'op2', packet({epicIssue: 'seven'}), ready('s2'));
-  await handoff(dir, 'op3', packet(), ready('s3', '2026-09-01T00:00:00.000Z'));
-  await handoff(dir, 'op4', packet(), {phase: 'receiver-ready'});
-  assert.deepEqual(await discoverTargets([{dir, agent: 'claude'}, {dir: join(dir, 'nope'), agent: 'pi'}], NOW), []);
-});
-
-test('herdr: session list keeps running sessions only', () => {
-  const json = JSON.stringify({sessions: [{name: 'default', running: true, socket_path: '/a.sock'}, {name: 'x', running: false, socket_path: '/b.sock'}]});
-  assert.deepEqual(parseSessionList(json), ['/a.sock']);
-});
-
-test('herdr: pane list keeps agent, status, session, revision, cwd and tab', () => {
-  const json = JSON.stringify({id: 'cli:pane:list', result: {panes: [
-    {pane_id: 'w1:p1', agent: 'pi', agent_status: 'idle', agent_session: {kind: 'path', value: '/s/x_s1.jsonl'}, revision: 36, cwd: '/repo', tab_id: 'w1:t1'},
-    {pane_id: 'w1:p2', agent_status: 'unknown', revision: 4},
-  ]}});
-  assert.deepEqual(parsePaneList('/a.sock', json), [
-    {socket: '/a.sock', paneId: 'w1:p1', agent: 'pi', status: 'idle', sessionValue: '/s/x_s1.jsonl', revision: 36, cwd: '/repo', tabId: 'w1:t1'},
-    {socket: '/a.sock', paneId: 'w1:p2', status: 'unknown', revision: 4},
-  ]);
-});
-
-test('herdr: a pi target matches by session path suffix, a claude target by id', () => {
-  const panes = [
-    {socket: '/a', paneId: 'w1:p1', agent: 'pi', status: 'idle', sessionValue: '/s/2026_s1.jsonl', revision: 1},
-    {socket: '/b', paneId: 'w1:p1', agent: 'claude', status: 'idle', sessionValue: 'c1', revision: 1},
-  ];
-  const base = {repo: 'r/r', epicIssue: 1, targetStage: 'implementation' as const, cwd: '/r', handoffAt: 0};
-  assert.equal(matchPane({...base, key: 's1', sessionId: 's1', agent: 'pi'}, panes)?.socket, '/a');
-  assert.equal(matchPane({...base, key: 'c1', sessionId: 'c1', agent: 'claude'}, panes)?.socket, '/b');
-  assert.equal(matchPane({...base, key: 's', sessionId: 's', agent: 'pi'}, panes), undefined, 'suffix must be _<id>.jsonl, not any ending');
-});
-
-test('gh: epic stage label and closed state', () => {
-  assert.deepEqual(parseEpic(JSON.stringify({state: 'OPEN', labels: [{name: 'Type: Scaffold'}, {name: 'Stage: Implementation'}]})), {stageLabel: 'Stage: Implementation', closed: false});
-  assert.deepEqual(parseEpic(JSON.stringify({state: 'CLOSED', labels: []})), {closed: true});
-  assert.equal(parseEpic('not json'), 'unknown');
-  assert.equal(parseEpic(JSON.stringify({state: 'OPEN', labels: [{name: 'Stage: Implementation'}, {name: 'Stage: Verification'}]})), 'unknown', 'two stage labels are never guessed');
-});
-
-test('herdr: tab list maps tab id to label', () => {
-  const json = JSON.stringify({id: 'cli:tab:list', result: {tabs: [{tab_id: 'w1:tA', label: 'scaffold-7d019e3f8e78'}, {tab_id: 'w1:t1'}], type: 'tab_list'}});
-  assert.deepEqual([...parseTabList(json)], [['w1:tA', 'scaffold-7d019e3f8e78']]);
-  assert.equal(parseTabList('nope').size, 0);
-});
-
-test('session creation time: pi file name, else a UUIDv7 id, else unknown', () => {
-  assert.equal(sessionCreatedAt('pi', '/h/.pi/agent-muu/sessions/--x--/2026-10-16T17-22-56-031Z_01a145bc-fd9f-74d9-b536-8e36d8bc0476.jsonl'), Date.parse('2026-10-16T17:22:56.031Z'));
-  assert.equal(sessionCreatedAt('claude', '0199f3a0-0000-7000-8000-000000000000'), 0x0199f3a00000);
-  assert.equal(sessionCreatedAt('claude', '6f1c2a10-1111-4222-8333-444455556666'), undefined, 'UUIDv4 carries no time');
-});
-
-const HANDOFF_AT = Date.parse('2026-10-16T04:41:26.683Z');
-const CWD = '/wt/epic-2';
-const piPane = (paneId: string, stamp: string, id: string, o: Partial<PaneSnapshot> = {}): PaneSnapshot => ({socket: '/papillon.sock', paneId, agent: 'pi', status: 'idle', sessionValue: `/h/.pi/agent-muu/sessions/--wt--/${stamp}_${id}.jsonl`, revision: 3, cwd: CWD, ...o});
-const lost = (o: Partial<Target> = {}): Target => ({key: '01a14303-cb93-71e0-8098-d73cc4d595c0', agent: 'pi', repo: 'KendrickMalar/lost-castle-above-the-clouds', epicIssue: 2, targetStage: 'implementation', cwd: CWD, sessionId: '01a14303-cb93-71e0-8098-d73cc4d595c0', handoffAt: HANDOFF_AT, tabTag: 'scaffold-7d019e3f8e78', ...o});
-
-test('successor: the 2026-10-18 case, same tab relaunched as another conversation, is found', () => {
-  const panes = [
-    piPane('w1:p7', '2026-10-15T08-23-31-125Z', '01a13ea8-c835-775d-b001-632a06624e6b', {tabLabel: '仕様改訂 #2'}),
-    piPane('w1:pB', '2026-10-16T04-24-27-785Z', '01a142f4-4788-7517-8261-d992dfe9168f', {tabLabel: '基本設計 v3（引き継ぎ）'}),
-    piPane('w1:pD', '2026-10-16T17-22-56-031Z', '01a145bc-fd9f-74d9-b536-8e36d8bc0476', {status: 'working', tabLabel: 'scaffold-7d019e3f8e78'}),
-    piPane('w1:p1', '2026-10-17T00-00-00-000Z', '01a14600-0000-7000-8000-000000000000', {cwd: '/elsewhere'}),
-  ];
-  const r = findSuccessor(lost(), panes, new Set());
-  assert.equal(r.kind, 'one');
-  assert.equal(r.kind === 'one' && r.pane.paneId, 'w1:pD');
-  assert.equal(r.kind === 'one' && r.sessionId, '01a145bc-fd9f-74d9-b536-8e36d8bc0476');
-});
-
-test('successor: the tagged tab wins over other later conversations in the same cwd', () => {
-  const panes = [
-    piPane('w1:pD', '2026-10-16T17-22-56-031Z', 'n1', {tabLabel: 'scaffold-7d019e3f8e78'}),
-    piPane('w1:pE', '2026-10-16T18-00-00-000Z', 'n2', {tabLabel: 'other'}),
-  ];
-  const r = findSuccessor(lost(), panes, new Set());
-  assert.equal(r.kind === 'one' && r.pane.paneId, 'w1:pD');
-});
-
-test('successor: two later conversations in the tagged tab are ambiguous', () => {
-  const panes = [
-    piPane('w1:pD', '2026-10-16T17-22-56-031Z', 'n1', {tabLabel: 'scaffold-7d019e3f8e78'}),
-    piPane('w1:pE', '2026-10-16T18-00-00-000Z', 'n2', {tabLabel: 'scaffold-7d019e3f8e78'}),
-  ];
-  const r = findSuccessor(lost(), panes, new Set());
-  assert.equal(r.kind, 'ambiguous');
-  assert.deepEqual(r.kind === 'ambiguous' && r.panes.map(p => p.paneId), ['w1:pD', 'w1:pE']);
-});
-
-test('successor: later conversations in the same cwd but outside the handoff tab are only reported, never taken', () => {
-  const one = findSuccessor(lost(), [piPane('w1:pD', '2026-10-16T17-22-56-031Z', 'n1', {tabLabel: '1'})], new Set());
-  assert.equal(one.kind, 'outside-tab');
-  assert.deepEqual(one.kind === 'outside-tab' && one.candidates.map(c => [c.sessionId, c.pane.paneId]), [['n1', 'w1:pD']]);
-  const untagged = findSuccessor(lost({tabTag: undefined}), [piPane('w1:pD', '2026-10-16T17-22-56-031Z', 'n1', {tabLabel: 'scaffold-7d019e3f8e78'})], new Set());
-  assert.equal(untagged.kind, 'outside-tab', 'a handoff without a tag has no tab to trust');
-});
-
-test('successor: older, other-agent, already-claimed, owner and timeless untagged conversations are not candidates', () => {
-  const panes = [
-    piPane('w1:p1', '2026-10-16T04-00-00-000Z', 'old'),
-    {...piPane('w1:p2', '2026-10-16T17-00-00-000Z', 'c'), agent: 'claude', sessionValue: '0199f3a0-0000-7000-8000-000000000000'},
-    piPane('w1:p3', '2026-10-16T17-00-00-000Z', 'claimed'),
-    piPane('w1:p4', '2026-10-16T17-00-00-000Z', 'owner'),
-    {...piPane('w1:p5', '', ''), sessionValue: '/h/sessions/no-stamp.jsonl'},
-  ];
-  assert.deepEqual(findSuccessor(lost({ownerSessionId: 'owner'}), panes, new Set(['claimed'])), {kind: 'none'});
-  const claude = lost({agent: 'claude', tabTag: undefined});
-  assert.equal(findSuccessor(claude, [{socket: '/s', paneId: 'w1:c', agent: 'claude', status: 'idle', sessionValue: '6f1c2a10-1111-4222-8333-444455556666', revision: 1, cwd: CWD}], new Set()).kind, 'none', 'a Claude id without a time needs the tagged tab');
-  assert.equal(findSuccessor({...claude, tabTag: 'scaffold-7d019e3f8e78'}, [{socket: '/s', paneId: 'w1:c', agent: 'claude', status: 'idle', sessionValue: '6f1c2a10-1111-4222-8333-444455556666', revision: 1, cwd: CWD, tabLabel: 'scaffold-7d019e3f8e78'}], new Set()).kind, 'one');
+  await handoff(dir, 'op1', packet({targetStage: 'completed'}), ready('s1', undefined, {fqn: HOST_FQN}));
+  await handoff(dir, 'op2', packet({epicIssue: 'seven'}), ready('s2', undefined, {fqn: HOST_FQN}));
+  await handoff(dir, 'op3', packet(), ready('s3', '2026-09-01T00:00:00.000Z', {fqn: HOST_FQN}));
+  await handoff(dir, 'op4', packet(), {phase: 'receiver-ready', fqn: HOST_FQN});
+  assert.deepEqual(await discoverTargets([{dir, agent: 'claude'}, {dir: join(dir, 'nope'), agent: 'pi'}], NOW, fleetWith()), []);
 });
