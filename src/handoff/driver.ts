@@ -131,7 +131,8 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
   const placeFor = (cwd: string): LaunchPlace => env.KEC_ORB_BOX === '1' ? {in: 'box', image: env.KEC_ORB_IMAGE ?? '', repo: input.repo} : {in: 'host', cwd};
   const launchFor = (packetPath: string, cwd: string, sessionName: string): LaunchValues => ({
     name: sessionName, packetPath, place: placeFor(cwd), profileId: ctx.profileId!, scaffoldDir: call.runtime.scaffoldDir, browserAccount,
-    ...(model ? {model: model.model, thinking: model.thinking} : {}),
+    // off and minimal are not valid `--effort` values: the session starts on the model alone.
+    ...(model ? {model: model.model, ...(model.thinking === 'off' || model.thinking === 'minimal' ? {} : {thinking: model.thinking})} : {}),
   });
   const unsafe = unsafeLaunchValues(launchFor(join(dir, 'packet.json'), targetCwd, name));
   if (unsafe.length) return blocked([problem('UNSAFE_LAUNCH_VALUE', unsafe.join(','), `The spawn arguments would contain ${unsafe.join(' and ')} with characters other than A-Z a-z 0-9 . _ / : @ + - (for example spaces or non-ASCII in the agent directory path). Nothing was started; use a plain path/model id.`)]);

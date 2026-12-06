@@ -109,7 +109,7 @@ function childRunning(c: ChildRun, now: number): boolean {
 
 function transient(target: Target, s: TargetState, tail: {at: number; message: string; transient: boolean; kind: 'error'}, revision: number, now: number, actions: WatchdogAction[], log: (e: string, d?: string) => void): void {
   // The stage watcher's decide() reads only the Epic and stage for its notice text; the pane fields are not used.
-  const entry: WatchEntry = {ownerSessionId: target.ownerSessionId ?? '', paneId: '', tabId: '', workspaceId: '', targetSessionId: target.sessionId, cwd: target.cwd, repo: target.repo ?? '', epicIssue: target.epicIssue, targetStage: target.targetStage, addedAt: ''};
+  const entry: WatchEntry = {ownerSessionId: target.ownerSessionId ?? '', fqn: target.fqn, ...(target.ownerFqn ? {ownerFqn: target.ownerFqn} : {}), targetSessionId: target.sessionId, cwd: target.cwd, repo: target.repo ?? '', epicIssue: target.epicIssue, targetStage: target.targetStage, addedAt: ''};
   const r = decide(entry, s.watch, {kind: 'idle', tail, sessionConfirmed: true}, now);
   s.watch = r.next;
   for (const a of r.actions) {
