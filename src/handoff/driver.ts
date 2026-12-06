@@ -1,6 +1,6 @@
-// Shared handoff transport (#5, reused by #9/#14/#15): new Herdr tab → fixed pi-profile launch → receiver-ready →
-// conditional Epic stage/label commit → fixed stage prompt → started receipt. Every step is journaled; unknown
-// outcomes are reconciled (tab label / receipts / Issue state) and never retried blindly. No tab is closed.
+// Shared handoff transport (#5, reused by #9/#14/#15): one `kec-orb-tool spawn` starts the new session with the fixed stage
+// prompt on stdin → receiver-ready → conditional Epic stage/label commit → started receipt. Every step is journaled; unknown
+// outcomes are reconciled (name list / receipts / Issue state) and never retried blindly. No session is stopped.
 import {randomBytes} from 'node:crypto';
 import {join} from 'node:path';
 import {
@@ -14,8 +14,8 @@ import {prepareLabelEdit} from '../core/label-policy.js';
 import type {ToolCall} from '../core/runtime.js';
 import {resolveBrowserAccount} from '../core/browser-account.js';
 import {readIssue, type GhOutcome} from '../ports/deterministic-gh.js';
-import {HerdrError, isSupportedHerdr, supportedHerdrLabel, type HerdrPort} from './herdr-client.js';
-import {buildLaunchCommand, unsafeLaunchValues} from './launcher.js';
+import {KecOrbToolError, type KecOrbToolPort} from './kec-orb-tool-client.js';
+import {buildSpawnArgs, unsafeLaunchValues, type LaunchPlace, type LaunchValues} from './launcher.js';
 import {SCAFFOLD_PROFILE_IDS, isScaffoldProfile} from './profiles.js';
 import {promptTag} from './receiver.js';
 import {pickEpicWorktree} from '../core/epic-worktree.js';
@@ -25,14 +25,26 @@ import {handoffDir, nonceSha256, readReceipt, writePacket, type HandoffPacketV1,
 export interface HandoffInput extends MutationInput { expectedStage: Stage; nextStage: Stage }
 /** `agentAbandoned`: stuck handoffs the parent agent abandoned itself in an agent-decision stage (no dialog). */
 /** `profileChanged`: the receiving session runs newer Profile instructions than this one (recorded, not refused). */
-export interface HandoffData { nonceSha256: string; tabId: string; paneId: string; targetSessionId: string; phase: string; agentAbandoned?: string[]; profileChanged?: {senderInstructionsDigest: string; receiverInstructionsDigest: string} }
+/** `fqn`: the new session's name in the kec-orb name list (sovereign.<Mac>.<crew or host>.<name>). */
+export interface HandoffData { nonceSha256: string; fqn: string; targetSessionId: string; phase: string; agentAbandoned?: string[]; profileChanged?: {senderInstructionsDigest: string; receiverInstructionsDigest: string} }
 export type StageGate = (snapshot: IssueSnapshot) => Promise<GateResult>;
 /** deterministic-gh tools every Scaffold stage session needs, besides this package's own registered tools. */
 export const BASE_REQUIRED_TOOLS = ['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current'];
 const STAGE_NAMES: Partial<Record<Stage, string>> = {specification: '仕様策定（Specification）', 'basic-design': '基本設計（BasicDesign）', implementation: '詳細設計・実装（Implementation）', verification: '検証（Verification）'};
+/** The session name prefix per target stage: `<prefix>-e<N>` (for example `spec-e10`). */
+const SESSION_PREFIX: Partial<Record<Stage, string>> = {specification: 'spec', 'basic-design': 'design', implementation: 'impl', verification: 'verify'};
 
 export function stagePrompt(stage: Stage, repo: string, epic: number, nonceSha: string): string {
   return `deterministic-scaffold: このセッションは Epic #${epic}（${repo}）の${STAGE_NAMES[stage] ?? stage}工程です。Epic を読み込み、この工程の作業を始めてください。前の会話の内容は引き継いでいません。［${promptTag(nonceSha)}］`;
+}
+
+/**
+ * A box session needs its image name (KEC_ORB_IMAGE) to be spawned at all. Checked before any approval is asked, so a call
+ * that cannot start nothing. A host session needs nothing more here.
+ */
+export function spawnPreflight(env: Record<string, string | undefined>): Problem[] {
+  if (env.KEC_ORB_BOX === '1' && !env.KEC_ORB_IMAGE) return [problem('SPAWN_UNAVAILABLE', 'KEC_ORB_IMAGE', 'This box has no image name (KEC_ORB_IMAGE), so a stage session cannot be started from it.')];
+  return [];
 }
 
 /** Input-bound checks that must hold until this operation itself commits the stage (re-run right before the body write). */
@@ -54,13 +66,10 @@ export async function committedByUs(s: IssueSnapshot, input: HandoffInput, journ
   return committedBy(s, input) && (await journal.list()).some(r => r.operationId === input.operationId && !r.abandonedAt);
 }
 
-async function herdrStep<T>(fn: () => Promise<T>): Promise<GhOutcome<T>> {
-  try { return {status: 'ok', data: await fn(), problems: [], isError: false}; }
-  catch (e) {
-    const kind = e instanceof HerdrError ? e.kind : 'unknown';
-    const p = [problem(kind === 'unknown' ? 'HERDR_OUTCOME_UNKNOWN' : 'HERDR_FAILED', 'herdr', (e as Error).message)];
-    return {status: kind === 'unknown' ? 'unknown' : 'blocked', problems: p, isError: true};
-  }
+/** A failed kec-orb-tool call: unknown when it may have taken effect (time-out, lost reply), otherwise blocked. */
+function spawnFailure(e: unknown): GhOutcome<never> {
+  const unknown = !(e instanceof KecOrbToolError) || e.kind === 'unknown';
+  return {status: unknown ? 'unknown' : 'blocked', problems: [problem(unknown ? 'KEC_ORB_TOOL_OUTCOME_UNKNOWN' : 'KEC_ORB_TOOL_FAILED', 'kec-orb-tool', (e as Error).message)], isError: true};
 }
 
 /** `resourceRefs` pins extra artifacts (e.g. integration ref and evidence hashes) into the private packet and the operation payload. */
@@ -68,13 +77,10 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
   const blocked = (problems: Problem[]): ScaffoldResult<HandoffData> => ({status: 'blocked', operation, problems});
   const env = call.environment();
   // ---- preconditions: any failure here has zero side effects -------------------------------------
-  if (env.HERDR_ENV !== '1' || !env.HERDR_WORKSPACE_ID || !env.HERDR_PANE_ID) return blocked([problem('HERDR_UNAVAILABLE', 'herdr', 'This session is not running inside Herdr.')]);
+  const place = spawnPreflight(env);
+  if (place.length) return blocked(place);
   if (env.PI_SUBAGENT_CHILD) return blocked([problem('CHILD_SESSION', 'session', 'A subagent child cannot start a stage session.')]);
-  const herdr: HerdrPort = call.herdr();
-  let version: {version: string; protocol: number};
-  try { version = await herdr.version(); } catch (e) { return blocked([problem('HERDR_UNAVAILABLE', 'herdr', (e as Error).message)]); }
-  if (!isSupportedHerdr(version))
-    return blocked([problem('HERDR_UNSUPPORTED', 'herdr', `Herdr ${version.version}/protocol ${version.protocol} is not verified (need ${supportedHerdrLabel()}).`)]);
+  const tool: KecOrbToolPort = call.kecOrbTool();
   const caps = await call.bridge.requireCapabilities(['gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current'], call.scope);
   if (!caps.ok) return blocked(caps.problems);
   const repoOnly = await call.repoContext(input.repo, null);
@@ -95,15 +101,15 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
   if (busy.length) {
     const stuck = problem('HANDOFF_IN_PROGRESS', 'operationId', `Another handoff of this Epic is in progress (${busy.map(r => r.operationId).join(', ')}); resume it, or abandon it from the parent TUI to start over.`);
     // Only a human in the parent TUI may abandon a stuck handoff — or the parent agent itself (no dialog, any mode) when the
-    // owner policy lists handoff-abandon or this is an agent-decision stage; never a child. Its tab and any receiving session are left as they are.
+    // owner policy lists handoff-abandon or this is an agent-decision stage; never a child. Its session is left as it is.
     const agentDecides = await call.agentMayDecide(input.repo, doc.workflowId, 'handoff-abandon');
     if (!agentDecides && !call.env.approvalUi.interactive) return blocked([stuck]);
     const details = busy.map(r => {
-      const tab = r.steps.find(s => s.name === 'tab-ids')?.data as {tabId?: string; paneId?: string} | undefined;
-      return `- operation ${r.operationId}（状態: ${r.status}、最後の段階: ${r.steps.at(-1)?.name ?? 'なし'}${tab?.tabId ? `、タブ ${tab.tabId}` : ''}）`;
+      const started = r.steps.find(s => s.name === 'spawn')?.data as {fqn?: string} | undefined;
+      return `- operation ${r.operationId}（状態: ${r.status}、最後の段階: ${r.steps.at(-1)?.name ?? 'なし'}${started?.fqn ? `、セッション ${started.fqn}` : ''}）`;
     }).join('\n');
     let ok = agentDecides;
-    if (!agentDecides) try { ok = await call.env.approvalUi.confirm('deterministic-scaffold: 止まっている引き継ぎを放棄しますか？', `Epic #${input.epicIssue}（${input.repo}）に、終わっていない引き継ぎがあります。\n${details}\n\n放棄すると、その引き継ぎは再開できなくなり、新しい引き継ぎを始めます。既存のタブや起動済みのPiは閉じません。GitHubのStage・本文は変えません。`, {signal: call.scope.signal}); } catch { ok = false; }
+    if (!agentDecides) try { ok = await call.env.approvalUi.confirm('deterministic-scaffold: 止まっている引き継ぎを放棄しますか？', `Epic #${input.epicIssue}（${input.repo}）に、終わっていない引き継ぎがあります。\n${details}\n\n放棄すると、その引き継ぎは再開できなくなり、新しい引き継ぎを始めます。既存のセッションは止めません。GitHubのStage・本文は変えません。`, {signal: call.scope.signal}); } catch { ok = false; }
     if (!ok || !call.scope.isCurrent()) return blocked([stuck]);
     for (const r of busy) await journal.abandon(r.operationId);
     if (agentDecides) agentAbandoned = busy.map(r => r.operationId);
@@ -114,31 +120,27 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
   const missingTools = BASE_REQUIRED_TOOLS.filter(t => !names.includes(t));
   if (missingTools.length) return blocked([problem('REQUIRED_TOOL_MISSING', 'tools', `This session lacks ${missingTools.join(', ')}; the receiving session would too.`)]);
   const requiredTools = [...BASE_REQUIRED_TOOLS, ...names.filter(n => n.startsWith('scaffold_'))].sort();
-  const binding = {workspaceId: env.HERDR_WORKSPACE_ID, paneId: env.HERDR_PANE_ID};
-  let live: {workspaceId: string; paneId: string};
-  try { live = await herdr.currentPane(); } catch (e) { return blocked([problem('HERDR_UNAVAILABLE', 'herdr', (e as Error).message)]); }
-  if (live.workspaceId !== binding.workspaceId || live.paneId !== binding.paneId) return blocked([problem('HERDR_BINDING_CHANGED', 'herdr', 'This tool is no longer running in the pane it was started from.')]);
   const model = call.env.currentModel();
   const browserAccount = resolveBrowserAccount(env, call.runtime.agentDir);
   const dir = handoffDir(ctx.workflowStateRoot, input.operationId);
-  const unsafe = unsafeLaunchValues({profileId: ctx.profileId!, agentDir: call.runtime.agentDir, scaffoldDir: call.runtime.scaffoldDir, browserAccount, packetPath: join(dir, 'packet.json'), ...(model ? {model: model.model, thinking: model.thinking} : {})});
-  if (unsafe.length) return blocked([problem('UNSAFE_LAUNCH_VALUE', unsafe.join(','), `The launch command would contain ${unsafe.join(' and ')} with characters other than A-Z a-z 0-9 . _ / : @ + - (for example spaces or non-ASCII in the agent directory path). Nothing was started; use a plain path/model id.`)]);
-
+  const name = `${SESSION_PREFIX[input.nextStage] ?? input.nextStage}-e${input.epicIssue}`;
   // The new stage session opens in the Epic branch's worktree when exactly one exists (design docs live there, not on main).
   // Decided once per operation: a resumed call reuses the cwd stored with `prepared` (the packet's cwd), even if worktrees changed since.
   let targetCwd = pickEpicWorktree(await call.runtime.git.listWorktrees(ctx.repoRoot), input.epicIssue) ?? ctx.repoRoot;
+  // A box session is placed by its image and repo (no cwd); a host session runs in the cwd.
+  const placeFor = (cwd: string): LaunchPlace => env.KEC_ORB_BOX === '1' ? {in: 'box', image: env.KEC_ORB_IMAGE ?? '', repo: input.repo} : {in: 'host', cwd};
+  const launchFor = (packetPath: string, cwd: string, sessionName: string): LaunchValues => ({
+    name: sessionName, packetPath, place: placeFor(cwd), profileId: ctx.profileId!, scaffoldDir: call.runtime.scaffoldDir, browserAccount,
+    ...(model ? {model: model.model, thinking: model.thinking} : {}),
+  });
+  const unsafe = unsafeLaunchValues(launchFor(join(dir, 'packet.json'), targetCwd, name));
+  if (unsafe.length) return blocked([problem('UNSAFE_LAUNCH_VALUE', unsafe.join(','), `The spawn arguments would contain ${unsafe.join(' and ')} with characters other than A-Z a-z 0-9 . _ / : @ + - (for example spaces or non-ASCII in the agent directory path). Nothing was started; use a plain path/model id.`)]);
   const resourceRefs = [...(extras.resourceRefs ?? []), ...pinnedDocRefs(doc)];
   const payloadDigest = taggedDigest('handoff', {input, requiredTools, ...(resourceRefs.length ? {resourceRefs} : {})});
   const result = await withOperation({operation, repo: input.repo, workflowId: doc.workflowId, operationId: input.operationId, payloadDigest, journal, scope: call.scope}, async run => {
     // The step budget starts here: time spent on the preconditions above (readiness, approvals) must not use it up, or a slow readiness would pause every call before `prepared`.
     const opDeadline = call.now() + (call.runtime.budgetMs ?? LIMITS.callTimeoutMs);
     const budget = () => { if (call.now() >= opDeadline) run.pause([problem('CALL_BUDGET_EXHAUSTED', '', 'Call budget used; progress is recorded. Call again with the same operationId.')]); };
-    const checkBinding = async () => {
-      run.checkpoint();
-      let now: {workspaceId: string; paneId: string};
-      try { now = await herdr.currentPane(); } catch (e) { return run.stop([problem('HERDR_UNAVAILABLE', 'herdr', (e as Error).message)]); }
-      if (now.workspaceId !== binding.workspaceId || now.paneId !== binding.paneId) run.stop([problem('HERDR_BINDING_CHANGED', 'herdr', 'The calling pane moved or reconnected; stopped instead of controlling another pane.')]);
-    };
     // prepared: private packet with a fresh nonce (journal keeps only its digest and path).
     budget();
     let prepared = run.done('prepared') as {packetPath: string; packetSha256: string; nonceSha256: string; cwd?: string} | undefined;
@@ -155,20 +157,52 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
       prepared = {packetPath: written.path, packetSha256: written.sha256, nonceSha256: nonceSha256(nonce), cwd: targetCwd};
       run.note('prepared', prepared);
     }
-    const label = `scaffold-${prepared.nonceSha256.slice(0, 12)}`;
-    // tab-created (no focus; reconciled by its unique label, never created twice).
-    await checkBinding();
-    let found: {tabId: string; paneId: string} | undefined;
-    const tab = (await run.write('tab-create', () => herdrStep(() => herdr.tabCreate({workspaceId: binding.workspaceId, cwd: targetCwd, label})), {
+    // spawn: one kec-orb-tool call starts the session with the stage prompt on stdin. A name in use (exit 73) is retried once
+    // with -<hex4>. The name a call used is noted (and saved) before the call, so a lost reply is reconciled by the name list.
+    const stdin = stagePrompt(input.nextStage, input.repo, input.epicIssue, prepared.nonceSha256);
+    const spawnAs = async (sessionName: string) => {
+      run.note('spawn-name', {name: sessionName});
+      await journal.save(run.record);
+      return tool.spawn(buildSpawnArgs(launchFor(prepared!.packetPath, targetCwd, sessionName)), stdin);
+    };
+    let found: {fqn: string} | undefined;
+    /** Looks a session name up in the sovereign name list: `ok: false` when the list cannot be read. */
+    const listedAs = async (sessionName: string): Promise<{ok: false} | {ok: true; fqn?: string}> => {
+      try {
+        const hit = (await tool.nameList({kind: 'sovereign'})).find(n => n.leaf === sessionName);
+        return hit ? {ok: true, fqn: hit.fqn} : {ok: true};
+      } catch { return {ok: false}; }
+    };
+    /** One spawn attempt. A lost reply is looked up at once: applied when the name list shows the session. */
+    const attempt = async (sessionName: string): Promise<GhOutcome<{fqn: string}> | 'clash'> => {
+      try {
+        return {status: 'ok', data: {fqn: (await spawnAs(sessionName)).fqn}, problems: [], isError: false};
+      } catch (e) {
+        if (e instanceof KecOrbToolError && e.exitCode === 73) return 'clash';
+        if (e instanceof KecOrbToolError && e.kind === 'unknown') {
+          const listed = await listedAs(sessionName);
+          if (listed.ok && listed.fqn) return {status: 'ok', data: {fqn: listed.fqn}, problems: [], isError: false};
+        }
+        return spawnFailure(e);
+      }
+    };
+    const spawned = (await run.write('spawn', async (): Promise<GhOutcome<{fqn: string}>> => {
+      const first = await attempt(name);
+      if (first !== 'clash') return first;
+      const second = await attempt(`${name}-${randomBytes(2).toString('hex')}`);
+      return second === 'clash' ? {status: 'blocked', problems: [problem('KEC_ORB_TOOL_FAILED', 'kec-orb-tool', 'The session name was taken twice (exit 73).')], isError: true} : second;
+    }, {
       reconcile: async () => {
-        // The label is unique per packet: a complete listing without it means the tab was never created.
-        try { const tabs = await herdr.tabList(binding.workspaceId); const t = tabs.find(x => x.label === label); if (t?.paneId) { found = {tabId: t.tabId, paneId: t.paneId}; return 'applied'; } return t ? 'unknown' : 'not-applied'; }
-        catch { return 'unknown'; }
+        const used = (run.done('spawn-name') as {name: string} | undefined)?.name ?? name;
+        const listed = await listedAs(used);
+        if (!listed.ok) return 'unknown';
+        if (!listed.fqn) return 'not-applied';
+        found = {fqn: listed.fqn};
+        return 'applied';
       },
-    })) ?? found ?? run.done('tab-ids') as {tabId: string; paneId: string} | undefined;
-    if (!tab) return run.stop([problem('HERDR_TAB_UNKNOWN', 'herdr', 'The created tab could not be identified.')]);
-    run.note('tab-ids', tab);
-    // pane-run: the fixed launch command in the created root pane only.
+    })) ?? found;
+    if (!spawned) return run.stop([problem('SPAWN_UNKNOWN', 'spawn', 'The new session could not be identified in the kec-orb name list.')]);
+    budget();
     const waitReceipt = async (phase: ReceiptPhase) => {
       const deadline = Math.min(call.now() + (call.runtime.waitMs ?? 60_000), opDeadline);
       for (;;) {
@@ -181,18 +215,6 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
         await new Promise(res => setTimeout(res, call.runtime.pollMs ?? 500));
       }
     };
-    budget();
-    const runStep = run.record.steps.find(s => s.name === 'pane-run');
-    if (!runStep || runStep.phase === 'failed') {
-      // Only an idle shell receives the launch command (also before a retry after a definite failure).
-      await checkBinding();
-      let shell: {shellReady: boolean};
-      try { shell = await herdr.processInfo(tab.paneId); } catch (e) { return run.stop([problem('HERDR_FAILED', 'herdr', (e as Error).message)]); }
-      if (!shell.shellReady) return run.stop([problem('HERDR_PANE_BUSY', 'herdr', 'The new tab is not at an idle shell; nothing was run.')]);
-    }
-    await run.write('pane-run', () => herdrStep(() => herdr.paneRun(tab.paneId, buildLaunchCommand({profileId: ctx.profileId!, agentDir: call.runtime.agentDir, scaffoldDir: call.runtime.scaffoldDir, browserAccount, packetPath: prepared!.packetPath, ...(model ? {model: model.model, thinking: model.thinking} : {})}))).then(o => ({...o, data: o.status === 'ok' ? true : undefined})), {
-      reconcile: async () => (await readReceipt(dir, 'receiver-ready', call.namespaceRoot)) ? 'applied' : 'unknown',
-    });
     // receiver-ready: the new session confirmed cwd/profile/account/tools for this packet.
     const ready = await waitReceipt('receiver-ready');
     if (!ready) return run.pause([problem('RECEIVER_NOT_READY', 'receiver', 'The new session has not confirmed the packet yet; call again with the same operationId.')]);
@@ -202,23 +224,20 @@ export async function handoffStage(input: HandoffInput, gate: StageGate, call: T
     // stage-committed: conditional Epic body (stage + public handoff state) then conditional labels.
     await commitStage(run, call, input, gate, prepared.nonceSha256, dir);
     budget();
-    // prompt-sent: fixed stage prompt to the recognized agent in the created pane.
-    await checkBinding();
-    await run.write('prompt', () => herdrStep(() => herdr.agentPrompt(tab.paneId, stagePrompt(input.nextStage, input.repo, input.epicIssue, prepared!.nonceSha256))).then(o => ({...o, data: o.status === 'ok' ? true : undefined})), {
-      reconcile: async () => (await readReceipt(dir, 'turn-started', call.namespaceRoot)) ? 'applied' : 'unknown',
-    });
-    // turn-started: only a started receipt from the same session completes the handoff.
+    // turn-started: only a started receipt from the same session completes the handoff (the prompt went in with the spawn).
     const started = await waitReceipt('turn-started');
     if (!started) return run.pause([problem('TURN_NOT_STARTED', 'receiver', 'The prompt was sent but the new session has not started its turn yet; call again with the same operationId.')]);
     if (started.sessionId !== ready.sessionId) return run.stop([problem('RECEIVER_SESSION_MISMATCH', 'receiver', 'A different session reported the start.')]);
-    return {status: 'applied', data: {nonceSha256: prepared.nonceSha256, tabId: tab.tabId, paneId: tab.paneId, targetSessionId: started.sessionId, phase: 'turn-started', ...(profileChanged ? {profileChanged} : {})}};
+    return {status: 'applied', data: {nonceSha256: prepared.nonceSha256, fqn: spawned.fqn, targetSessionId: started.sessionId, phase: 'turn-started', ...(profileChanged ? {profileChanged} : {})}};
   });
   if (result.status === 'applied' && call.runtime.watch) {
     const d = result.data as HandoffData;
     try {
+      // The owner's own name is recorded when it is known; a failed lookup leaves it out (the registration does not depend on it).
+      const ownerFqn = await tool.nameWhoami().catch(() => null);
       await call.runtime.watch.add({
-        ownerSessionId: call.env.identity().sessionId, paneId: d.paneId, tabId: d.tabId, workspaceId: binding.workspaceId,
-        targetSessionId: d.targetSessionId, cwd: targetCwd, repo: input.repo, epicIssue: input.epicIssue, targetStage: input.nextStage,
+        ownerSessionId: call.env.identity().sessionId, fqn: d.fqn, ...(ownerFqn ? {ownerFqn} : {}), targetSessionId: d.targetSessionId,
+        cwd: targetCwd, repo: input.repo, epicIssue: input.epicIssue, targetStage: input.nextStage,
         addedAt: new Date(call.now()).toISOString(),
       });
     } catch { /* Watching is best effort; the handoff itself is already applied. */ }

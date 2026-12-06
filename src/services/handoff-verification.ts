@@ -4,7 +4,7 @@
 import {decodeMutationInput, isGitObjectId, isSha256, problem, type Decoded, type EpicDocV1, type GitObjectId, type IssueSnapshot, type MutationInput, type OwnedEvidenceRef, type Problem, type ScaffoldResult} from '../core/contracts.js';
 import {checkFeatureIntegration, evidenceRootOf, readEvidence} from '../core/evidence.js';
 import {prepareLabelEdit} from '../core/label-policy.js';
-import {committedByUs, handoffStage, type HandoffData, type StageGate} from '../handoff/driver.js';
+import {committedByUs, handoffStage, spawnPreflight, type HandoffData, type StageGate} from '../handoff/driver.js';
 import type {ToolCall} from '../core/runtime.js';
 import {readIssue} from '../ports/deterministic-gh.js';
 import {readFeatureSet} from '../ports/feature-set.js';
@@ -53,7 +53,8 @@ export async function handoffVerification(input: VerificationHandoffInput, call:
   };
   if (!(await committedByUs(snap.value, handoff, call.journal(context.value)))) {
     const env = call.environment();
-    if (env.HERDR_ENV !== '1' || !env.HERDR_WORKSPACE_ID || !env.HERDR_PANE_ID) return blocked([problem('HERDR_UNAVAILABLE', 'herdr', 'This session is not running inside Herdr.')]);
+    const spawnProblems = spawnPreflight(env);
+    if (spawnProblems.length) return blocked(spawnProblems);
     if (env.PI_SUBAGENT_CHILD) return blocked([problem('CHILD_SESSION', 'session', 'A subagent child cannot start a stage session.')]);
     if (doc.stage !== 'implementation') return blocked([problem('STAGE_MISMATCH', 'stage', `Epic is in ${doc.stage}, not implementation.`)]);
     const stale = [
