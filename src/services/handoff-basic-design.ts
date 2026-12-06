@@ -4,7 +4,7 @@
 import {decodeMutationInput, problem, type ApprovalRef, type Decoded, type EpicDocV1, type IssueSnapshot, type MutationInput, type ScaffoldResult} from '../core/contracts.js';
 import {approvalNeedsConfirmation, approvalViewDigest, withAgentApproval} from '../core/approvals.js';
 import {checkSpecificationReady, specificationApprovalView} from '../core/specification-gate.js';
-import {committedByUs, handoffStage, type HandoffData, type StageGate} from '../handoff/driver.js';
+import {committedByUs, handoffStage, spawnPreflight, type HandoffData, type StageGate} from '../handoff/driver.js';
 import {prepareLabelEdit} from '../core/label-policy.js';
 import type {ToolCall} from '../core/runtime.js';
 import {readIssue} from '../ports/deterministic-gh.js';
@@ -31,7 +31,8 @@ export async function handoffBasicDesign(input: MutationInput, call: ToolCall): 
   const ours = await committedByUs(snap.value, handoff, call.journal(context.value));
   if (!ours) {
     const env = call.environment();
-    if (env.HERDR_ENV !== '1' || !env.HERDR_WORKSPACE_ID || !env.HERDR_PANE_ID) return blocked([problem('HERDR_UNAVAILABLE', 'herdr', 'This session is not running inside Herdr.')]);
+    const spawnProblems = spawnPreflight(env);
+    if (spawnProblems.length) return blocked(spawnProblems);
     if (env.PI_SUBAGENT_CHILD) return blocked([problem('CHILD_SESSION', 'session', 'A subagent child cannot approve the specification or start a stage session.')]);
     if (doc.stage !== 'specification') return blocked([problem('STAGE_MISMATCH', 'stage', `Epic is in ${doc.stage}, not specification.`)]);
     // The orchestrator's plan: an Epic marked plan-pending or blocked by an open Epic of this repo waits here.

@@ -15,6 +15,8 @@ export interface FakeKecOrbTool extends KecOrbToolPort {
   readonly calls: FakeCall[];
   /** spawn の結果のキュー（先頭から使う）。Error を入れると投げる。空なら投げる（黙って成功させない）。 */
   spawnResults: (SpawnResult | Error)[];
+  /** spawn が呼ばれたとき、結果のキューを読む前に呼ぶ（偽の受け手の準備・結果の用意に使う）。 */
+  onSpawn?: (args: readonly string[], stdin: string | undefined) => void | Promise<void>;
   /** state の答え。関数にすると fqns から作る。Error を入れると投げる。 */
   stateResult: StateResult | Error | ((fqns: readonly string[] | undefined) => StateResult);
   /** name list の答え。Error を入れると投げる。 */
@@ -41,6 +43,7 @@ export function createFakeKecOrbTool(): FakeKecOrbTool {
     },
     async spawn(args, stdin) {
       fake.calls.push({method: 'spawn', args: [...args], ...(stdin === undefined ? {} : {stdin})});
+      await fake.onSpawn?.(args, stdin);
       const next = fake.spawnResults.shift();
       if (next === undefined) throw new Error('fake kec-orb-tool: spawn の結果が未設定です');
       if (next instanceof Error) throw next;
@@ -71,6 +74,20 @@ export function createFakeKecOrbTool(): FakeKecOrbTool {
     },
   };
   return fake;
+}
+
+/** spawn の引数から `--<flag> <値>` の値を取る（無ければ undefined）。 */
+export function argValue(args: readonly string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/** spawn の引数から `--env NAME=値` の値を取る（無ければ undefined）。 */
+export function envArg(args: readonly string[], name: string): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--env' && args[i + 1]?.startsWith(name + '=')) return args[i + 1]!.slice(name.length + 1);
+  }
+  return undefined;
 }
 
 export interface FakeBehavior {
@@ -139,4 +156,10 @@ export async function readFakeCalls(callsFile: string): Promise<FakeCallRecord[]
     throw e;
   });
   return text.split('\n').filter(line => line.length > 0).map(line => JSON.parse(line) as FakeCallRecord);
+}
+
+/** Lists one more name in the fake name list (a session that started shows up as a sovereign name). */
+export function addName(tool: FakeKecOrbTool, entry: NameEntry): void {
+  const current = tool.names instanceof Error ? [] : tool.names;
+  tool.names = [...current, entry];
 }
