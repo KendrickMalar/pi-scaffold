@@ -1,5 +1,5 @@
-// Runs in the receiving Pi (--scaffold-handoff <packet>). Confirms the packet belongs to this session's
-// cwd/profile/account/tools and writes owner-only receipts the driver waits for. It is not an AI tool.
+// Runs in the receiving Pi (SCAFFOLD_HANDOFF, or --scaffold-handoff for older launches). Confirms the packet belongs to
+// this session's cwd/profile/account/tools and writes owner-only receipts the driver waits for. It is not an AI tool.
 import {dirname} from 'node:path';
 import {realpath} from 'node:fs/promises';
 import {failed, okValue, problem, type Decoded, type Problem} from '../core/contracts.js';
@@ -11,9 +11,18 @@ import {nonceSha256, readPacket, readReceipt, writeReceipt, type HandoffPacketV1
 
 const real = async (p: string) => { try { return await realpath(p); } catch { return p; } };
 
+/** The packet path: SCAFFOLD_HANDOFF first (an empty value counts as not set), then the --scaffold-handoff flag. */
+export function resolvePacketPath(env: Record<string, string | undefined>, flag: string | undefined): string | undefined {
+  const fromEnv = env.SCAFFOLD_HANDOFF;
+  if (fromEnv) return fromEnv;
+  return flag || undefined;
+}
+
 export interface ReceiverInput {
   packetPath: string; agentDir: string; scaffoldDir?: string; cwd: string; sessionId: string;
   sessionEntries: readonly unknown[]; toolNames: readonly string[]; policy: OwnerPolicy | undefined;
+  /** This session's kec-orb-tool name (`name whoami`). null or absent when the lookup failed; the packet is still accepted. */
+  fqn?: string | null;
 }
 export async function acceptStartupPacket(input: ReceiverInput): Promise<Decoded<{packet: HandoffPacketV1; packetSha256: string}>> {
   const root = resolveScaffoldDir({DETERMINISTIC_SCAFFOLD_DIR: input.scaffoldDir}, input.agentDir);
@@ -39,7 +48,7 @@ export async function acceptStartupPacket(input: ReceiverInput): Promise<Decoded
   const dir = dirname(input.packetPath);
   const existing = await readReceipt(dir, 'receiver-ready', root);
   if (existing && existing.sessionId !== input.sessionId) return failed([problem('RECEIVER_ALREADY_CLAIMED', 'session', 'Another session already accepted this packet.')]);
-  if (!existing) await writeReceipt(dir, {version: 1, phase: 'receiver-ready', nonceSha256: nonceSha256(packet.nonce), packetSha256: sha256, sessionId: input.sessionId, at: new Date().toISOString(), ...changed}, root);
+  if (!existing) await writeReceipt(dir, {version: 1, phase: 'receiver-ready', nonceSha256: nonceSha256(packet.nonce), packetSha256: sha256, sessionId: input.sessionId, at: new Date().toISOString(), fqn: input.fqn ?? null, ...changed}, root);
   return okValue({packet, packetSha256: sha256});
 }
 

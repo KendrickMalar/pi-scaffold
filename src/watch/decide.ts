@@ -9,9 +9,10 @@ export const HERDR_FAILURE_LIMIT = 3;
 export const CONTINUE_PROMPT = 'deterministic-scaffold: 一時的なエラーで止まったため再開します。直前の作業を続けてください。';
 const MESSAGE_CHARS = 120;
 
+/** A watch is one handed-off child, identified by its kec-orb-tool FQN. `ownerFqn`: the parent's FQN, when known. */
 export interface WatchEntry {
-  ownerSessionId: string; paneId: string; tabId: string; workspaceId: string; targetSessionId: string;
-  cwd: string; repo: string; epicIssue: number; targetStage: string; addedAt: string;
+  ownerSessionId: string; fqn: string; targetSessionId: string;
+  cwd: string; repo: string; epicIssue: number; targetStage: string; addedAt: string; ownerFqn?: string;
 }
 export interface WatchProgress {
   /** A pending schedule applies only to the error it was announced for: `pendingErrorAt` is that error's `at`.
@@ -22,7 +23,7 @@ export const INITIAL_PROGRESS: WatchProgress = Object.freeze({retryCount: 0, her
 
 export type Observation =
   | {kind: 'gone'} | {kind: 'exited'} | {kind: 'replaced'} | {kind: 'working'} | {kind: 'blocked'}
-  /** `sessionConfirmed`: Herdr reported the pane's session and it is the handed-off one. Only then is a continue sent. */
+  /** `sessionConfirmed`: the child's state (kec-orb-tool state) is for the handed-off session. Only then is a continue sent. */
   | {kind: 'idle'; tail: TailResult; sessionConfirmed: boolean}
   | {kind: 'unclear'; reason: string};
 export type NoticeLevel = 'info' | 'warning' | 'error';
