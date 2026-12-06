@@ -19,15 +19,15 @@ export interface ToolDefinitionLike {
   execute(id: string, params: unknown, signal: AbortSignal | undefined, update: unknown, ctx: unknown): Promise<{structuredContent: unknown; isError: boolean; content: unknown[]}>;
 }
 export type CreateTool = (runtime: ScaffoldRuntime) => ToolDefinitionLike;
-import type {HerdrPort} from '../../src/handoff/herdr-client.js';
-export interface FakeHerdrLike { calls: {command: string; args: unknown}[] }
+import type {KecOrbToolPort} from '../../src/handoff/kec-orb-tool-client.js';
+import {createFakeKecOrbTool, type FakeKecOrbTool} from './fake-kec-orb-tool.js';
 export interface Scenario {
   gh?: FakeDeterministicGh; trusted?: boolean; interactive?: boolean; confirm?: boolean | ((title: string, message: string) => boolean); child?: boolean;
   /** ctx.cwd of the session (default /synthetic/repo). */
   cwd?: string;
   origin?: string; sessionEntries?: unknown[]; policy?: OwnerPolicy; availableModels?: string[]; scopedModels?: string[];
-  defaultParams?: Record<string, unknown>; herdr?: FakeHerdrLike & Partial<HerdrPort>;
-  /** Process environment seen by the tool (HERDR_*, PI_SUBAGENT_CHILD…). */
+  defaultParams?: Record<string, unknown>; kecOrbTool?: FakeKecOrbTool;
+  /** Process environment seen by the tool (KEC_ORB_BOX, KEC_ORB_IMAGE, PI_SUBAGENT_CHILD…). Defaults to the host (empty). */
   environment?: Record<string, string | undefined>; waitMs?: number; pollMs?: number;
   /** Tool names registered in the calling session (ctx.tools). */
   tools?: string[];
@@ -52,7 +52,7 @@ export interface Scenario {
 }
 export interface Invocation {
   r: ScaffoldResult; isError: boolean; inputSchemaValid: boolean; inputSchemaErrors: string[]; outputSchemaValid: boolean;
-  ghWrites: number; herdrCalls: number; confirmCalls: number;
+  ghWrites: number; kecOrbToolCalls: number; confirmCalls: number;
 }
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
@@ -68,7 +68,7 @@ export async function createHarness(createTool: CreateTool, {scenario = {}}: {sc
   await mkdir(join(agentDir, 'deterministic-scaffold'), {recursive: true, mode: 0o700});
   if (scenario.policy) await writeFile(join(agentDir, 'deterministic-scaffold', 'policy.json'), JSON.stringify(scenario.policy), {mode: 0o600});
   const gh = scenario.gh ?? new FakeDeterministicGh();
-  const herdr = scenario.herdr ?? {calls: []};
+  const kecOrbTool = scenario.kecOrbTool ?? createFakeKecOrbTool();
   const git: GitReader = {
     listWorktrees: async () => scenario.worktrees ?? [],
     run: async (args: readonly string[]) => {
@@ -91,7 +91,7 @@ export async function createHarness(createTool: CreateTool, {scenario = {}}: {sc
     readBlob: async (commit, path) => { const v = scenario.blobs?.[`${commit}:${path}`]; if (v === '__THROW__') throw new Error('TOO_LARGE: synthetic'); return v === undefined ? undefined : Buffer.from(v); },
     listTree: async (_ref, path) => scenario.tree?.[path] ?? [],
   };
-  const runtime = createRuntime({agentDir, git, timeoutMs: 2000, ...(scenario.environment ? {environment: () => scenario.environment!} : {}), ...(scenario.herdr && 'tabCreate' in scenario.herdr ? {herdr: () => scenario.herdr as HerdrPort} : {}), ...(scenario.waitMs !== undefined ? {waitMs: scenario.waitMs} : {}), ...(scenario.pollMs !== undefined ? {pollMs: scenario.pollMs} : {}), ...(scenario.budgetMs !== undefined ? {budgetMs: scenario.budgetMs} : {}), ...(scenario.now ? {now: scenario.now} : {})});
+  const runtime = createRuntime({agentDir, git, timeoutMs: 2000, environment: () => scenario.environment ?? {}, kecOrbTool: () => kecOrbTool as KecOrbToolPort, ...(scenario.waitMs !== undefined ? {waitMs: scenario.waitMs} : {}), ...(scenario.pollMs !== undefined ? {pollMs: scenario.pollMs} : {}), ...(scenario.budgetMs !== undefined ? {budgetMs: scenario.budgetMs} : {}), ...(scenario.now ? {now: scenario.now} : {})});
   if (scenario.handoff) runtime.handoff = scenario.handoff;
   if (scenario.activeTools) runtime.activeToolNames = () => scenario.activeTools!;
   const tool = createTool(runtime);
@@ -110,19 +110,19 @@ export async function createHarness(createTool: CreateTool, {scenario = {}}: {sc
   };
   const previousChild = process.env.PI_SUBAGENT_CHILD;
   return {
-    tool, runtime, gh, herdr, agentDir,
+    tool, runtime, gh, kecOrbTool, agentDir,
     defaultParams: scenario.defaultParams ?? {},
     async invoke(params: unknown = scenario.defaultParams, signal?: AbortSignal): Promise<Invocation> {
       const inputSchemaValid = Check(tool.parameters, params);
       const inputSchemaErrors = inputSchemaValid ? [] : [...Errors(tool.parameters, params)].map(e => `${e.instancePath} ${e.message}`);
-      const writesBefore = gh.writes, herdrBefore = herdr.calls.length, confirmBefore = confirmCalls;
+      const writesBefore = gh.writes, toolBefore = kecOrbTool.calls.length, confirmBefore = confirmCalls;
       if (scenario.child) process.env.PI_SUBAGENT_CHILD = '1';
       try {
         const out = await tool.execute('harness-call', params, signal, undefined, ctx);
         return {
           r: out.structuredContent as ScaffoldResult, isError: out.isError, inputSchemaValid, inputSchemaErrors,
           outputSchemaValid: tool.outputSchema ? Check(tool.outputSchema, out.structuredContent) : false,
-          ghWrites: gh.writes - writesBefore, herdrCalls: herdr.calls.length - herdrBefore, confirmCalls: confirmCalls - confirmBefore,
+          ghWrites: gh.writes - writesBefore, kecOrbToolCalls: kecOrbTool.calls.length - toolBefore, confirmCalls: confirmCalls - confirmBefore,
         };
       } finally { if (previousChild === undefined) delete process.env.PI_SUBAGENT_CHILD; else process.env.PI_SUBAGENT_CHILD = previousChild; }
     },

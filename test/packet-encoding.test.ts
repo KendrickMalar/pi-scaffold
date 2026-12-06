@@ -84,3 +84,24 @@ test('receiver continues rejecting a UTF-8 BOM before packet JSON without writin
   assert.equal((await lstat(f.written.path)).ino, inode);
   assert.deepEqual(await readFile(f.written.path), bytes);
 });
+
+// AC502-b: the receiver writes the sender-given fqn (the kec-orb-tool name whoami result) into ready.json.
+test('receiver records the given fqn in ready.json', async t => {
+  const f = await fixture(t);
+  const fqn = 'sovereign.alps.host.impl-e1237';
+  assert.ok((await acceptStartupPacket({...f.input, fqn})).ok);
+  const raw = JSON.parse(await readFile(join(f.dir, 'ready.json'), 'utf8')) as {fqn?: unknown};
+  assert.equal(raw.fqn, fqn);
+  const ready = await readReceipt(f.dir, 'receiver-ready', f.scaffoldDir);
+  assert.equal(ready?.fqn, fqn);
+});
+
+// AC502-b: no fqn, or a failed lookup (null), is recorded as null, and the packet is still accepted.
+test('receiver records null in ready.json when no fqn is given or the lookup failed', async t => {
+  for (const fqn of [undefined, null] as const) {
+    const f = await fixture(t);
+    assert.ok((await acceptStartupPacket({...f.input, fqn})).ok);
+    const raw = JSON.parse(await readFile(join(f.dir, 'ready.json'), 'utf8')) as {fqn?: unknown};
+    assert.equal(raw.fqn, null, `fqn ${String(fqn)}`);
+  }
+});

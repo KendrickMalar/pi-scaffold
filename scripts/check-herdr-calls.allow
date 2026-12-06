@@ -1,0 +1,3 @@
+# 棚卸しの許す一覧（scripts/check-herdr-calls.mjs が読む）
+# 書式: <path の glob>|<行の全文 か *>|<理由>（理由は必須。どの当たりにも当たらない行は終了 2）
+# 0.16.0 時点で許す行は無い。過去の記録（docs/superpowers/・docs/spec/epic-*/）は検査の対象外。

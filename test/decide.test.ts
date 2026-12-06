@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {CONTINUE_PROMPT, decide, INITIAL_PROGRESS, MAX_AUTO_CONTINUE, RETRY_DELAYS_MS, type Observation, type WatchEntry, type WatchProgress} from '../src/watch/decide.js';
 
-const entry: WatchEntry = {ownerSessionId: 'parent', paneId: 'w9:p2', tabId: 'w9:t2', workspaceId: 'w9', targetSessionId: 'target-session', cwd: '/synthetic/repo', repo: 'example/demo', epicIssue: 10, targetStage: 'specification', addedAt: '2026-10-11T00:00:00.000Z'};
+const entry: WatchEntry = {ownerSessionId: 'parent', fqn: 'sovereign.alps.host.spec-e10', targetSessionId: 'target-session', cwd: '/synthetic/repo', repo: 'example/demo', epicIssue: 10, targetStage: 'specification', addedAt: '2026-10-11T00:00:00.000Z'};
 const transient = (at = 100): Observation => ({kind: 'idle', sessionConfirmed: true, tail: {kind: 'error', transient: true, message: 'fetch failed', at}});
 const run = (obs: Observation, progress: WatchProgress = INITIAL_PROGRESS, now = 0) => decide(entry, progress, obs, now);
 const types = (r: ReturnType<typeof decide>) => r.actions.map(a => a.type);

@@ -5,7 +5,7 @@ import {decodeMutationInput, problem, type ApprovalRef, type Decoded, type EpicD
 import {approvalNeedsConfirmation, approvalViewDigest, withAgentApproval} from '../core/approvals.js';
 import {blobKey, checkDesignReady, startApprovalView} from '../core/design-gate.js';
 import {prepareLabelEdit} from '../core/label-policy.js';
-import {committedByUs, handoffStage, type HandoffData, type StageGate} from '../handoff/driver.js';
+import {committedByUs, handoffStage, spawnPreflight, type HandoffData, type StageGate} from '../handoff/driver.js';
 import type {ToolCall} from '../core/runtime.js';
 import {readIssue} from '../ports/deterministic-gh.js';
 import {verifyWavesReading} from './waves-verify.js';
@@ -54,7 +54,8 @@ export async function handoffImplementation(input: MutationInput, call: ToolCall
   if (!(await committedByUs(snap.value, handoff, call.journal(context.value)))) {
     // Cheap preconditions first: nothing is asked for a handoff that cannot proceed.
     const env = call.environment();
-    if (env.HERDR_ENV !== '1' || !env.HERDR_WORKSPACE_ID || !env.HERDR_PANE_ID) return blocked([problem('HERDR_UNAVAILABLE', 'herdr', 'This session is not running inside Herdr.')]);
+    const spawnProblems = spawnPreflight(env);
+    if (spawnProblems.length) return blocked(spawnProblems);
     if (env.PI_SUBAGENT_CHILD) return blocked([problem('CHILD_SESSION', 'session', 'A subagent child cannot approve or start implementation.')]);
     if (doc.stage !== 'basic-design') return blocked([problem('STAGE_MISMATCH', 'stage', `Epic is in ${doc.stage}, not basic-design.`)]);
     const stale = [

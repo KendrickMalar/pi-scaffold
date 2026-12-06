@@ -222,7 +222,7 @@ test('instructions inside a conclusion are stored as text only: no REQ/AC/D chan
   assert.equal(out.r.status, 'applied');
   assert.deepEqual([docOf(gh).requirements, docOf(gh).criteria, docOf(gh).decisions], [start.requirements, start.criteria, start.decisions]);
   assert.deepEqual([...new Set(gh.calls.map(c => c.name))].filter(n => !['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current'].includes(n)), []);
-  assert.equal(out.herdrCalls, 0);
+  assert.equal(out.kecOrbToolCalls, 0);
 });
 
 // ---- review follow-ups --------------------------------------------------------------------------

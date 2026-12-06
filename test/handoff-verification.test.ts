@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {dirname, join} from 'node:path';
 import {createHarness, loadToolModule, type Scenario} from './helpers/harness.js';
 import {FakeDeterministicGh} from './helpers/fake-deterministic-gh.js';
-import {FakeHerdr} from './helpers/fake-herdr.js';
+import {addName, argValue, createFakeKecOrbTool, envArg, type FakeKecOrbTool} from './helpers/fake-kec-orb-tool.js';
 import {renderEpicBlock, renderFeatureBlock} from '../src/core/epic-render.js';
 import {parseIssueBody} from '../src/core/body-codec.js';
 import {sha256Text} from '../src/core/digests.js';
@@ -20,7 +20,8 @@ const INTEGRATION = 'a1'.repeat(20), FEATURE_A = 'b2'.repeat(20), SUITE = 'c3'.r
 const commits = {exists: [INTEGRATION, FEATURE_A, SUITE, UNRELATED], ancestors: [[FEATURE_A, INTEGRATION], [SUITE, INTEGRATION]] as [string, string][]};
 const policy: OwnerPolicy = {version: 1, repos: {'example/demo': {authMode: 'file-backed', models: []}}};
 const profile = {type: 'custom', customType: 'startup-profile-state', data: {version: 1, id: 'developer', label: 'developer', instructions: '開発用（架空）'}};
-const environment = {HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'w9', HERDR_PANE_ID: 'w9:pA', HERDR_SOCKET_PATH: '/synthetic/herdr.sock'};
+// The host (no KEC_ORB_BOX).
+const environment = {};
 const TOOLS = ['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current', 'scaffold_handoff_verification'];
 const ISSUES = [11, 12];
 
@@ -52,43 +53,50 @@ async function writeEvidence(agentDir: string, mutate: (reports: Report[]) => vo
   for (const r of reports) { const text = JSON.stringify(r); await owned(join(root, `reports/${r.featureIssue}.json`), text); refs.push({relativePath: `reports/${r.featureIssue}.json`, sha256: sha256Text(text)}); }
   return refs;
 }
-function receiver(herdr: FakeHerdr, agentDir: () => string, seen: {packet?: Record<string, unknown>}) {
+const spawnCalls = (tool: FakeKecOrbTool) => tool.calls.filter(c => c.method === 'spawn') as {method: 'spawn'; args: string[]; stdin?: string}[];
+/**
+ * The receiving session, simulated with the real receiver code: accepted on spawn, and the turn starts on the stdin prompt.
+ * `startTurn: false` keeps the turn silent (the first call pauses; a later recordTurnStarted with the spawn's stdin starts it).
+ */
+function receiver(tool: FakeKecOrbTool, agentDir: () => string, seen: {packet?: Record<string, unknown>; startTurn?: boolean}) {
   let packetPath = '';
-  herdr.onPaneRun = async (_pane, command) => {
-    packetPath = /--scaffold-handoff '([^']+)'/.exec(command)![1]!;
+  tool.onSpawn = async (args, stdin) => {
+    packetPath = envArg(args, 'SCAFFOLD_HANDOFF')!;
     seen.packet = JSON.parse((await import('node:fs')).readFileSync(packetPath, 'utf8'));
+    tool.spawnResults.push({fqn: `sovereign.test-mac.host.${argValue(args, '--name')}`});
+    addName(tool, {fqn: `sovereign.test-mac.host.${argValue(args, '--name')}`, kind: 'sovereign', leaf: argValue(args, '--name')!});
     const r = await acceptStartupPacket({packetPath, agentDir: agentDir(), cwd: '/synthetic/repo', sessionId: 'verify-session', sessionEntries: [profile], toolNames: TOOLS, policy});
     assert.ok(r.ok, JSON.stringify(r));
+    if (seen.startTurn !== false) await recordTurnStarted({packetPath, agentDir: agentDir(), sessionId: 'verify-session', prompt: stdin ?? ''});
   };
-  herdr.onPrompt = async (_pane, text) => { await recordTurnStarted({packetPath, agentDir: agentDir(), sessionId: 'verify-session', prompt: text}); };
 }
-async function harness(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, scenario: Scenario = {}) {
+async function harness(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, scenario: Scenario = {}, seen: {packet?: Record<string, unknown>; startTurn?: boolean} = {}) {
   const {createTool} = await loadToolModule('extensions/tools/handoff-verification.ts');
-  const herdr = new FakeHerdr(); const seen: {packet?: Record<string, unknown>} = {};
+  const tool = createFakeKecOrbTool();
   let agentDir = '';
-  receiver(herdr, () => agentDir, seen);
-  const h = await createHarness(createTool, {scenario: {gh, herdr, policy, sessionEntries: [profile], environment, tools: TOOLS, waitMs: 300, pollMs: 10, commits, ...scenario}});
+  receiver(tool, () => agentDir, seen);
+  const h = await createHarness(createTool, {scenario: {gh, kecOrbTool: tool, policy, sessionEntries: [profile], environment, tools: TOOLS, waitMs: 300, pollMs: 10, commits, ...scenario}});
   agentDir = h.agentDir;
   t.after(h.dispose);
-  return {h, herdr, seen};
+  return {h, tool, seen};
 }
 const params = (gh: FakeDeterministicGh, evidenceRefs: unknown, extra: Record<string, unknown> = {}) => ({
   repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: docOf(gh).revision, expectedBodySha256: sha256Text(gh.issues.get(10)!.body),
   integrationRef: INTEGRATION, evidenceRefs, ...extra,
 });
-const noLaunch = (herdr: FakeHerdr, gh: FakeDeterministicGh) => {
-  assert.equal(herdr.tabCreates, 0); assert.equal(herdr.count('paneRun'), 0);
+const noLaunch = (tool: FakeKecOrbTool, gh: FakeDeterministicGh) => {
+  assert.equal(tool.count('spawn'), 0, 'no spawn');
   assert.equal(gh.conditionalChanges.length, 0); assert.equal(gh.count('gh_issue_close_if_current') + gh.count('gh_issue_close'), 0);
 };
 async function expectBlocked(t: {after(fn: () => Promise<void>): void}, mutate: (r: Report[]) => void, code: string, opts: {skipLogs?: string[]; extra?: Record<string, unknown>; gh?: FakeDeterministicGh; refs?: (refs: {relativePath: string; sha256: string}[], agentDir: string) => Promise<unknown> | unknown} = {}) {
   const gh = opts.gh ?? world();
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   let refs: unknown = await writeEvidence(h.agentDir, mutate, opts);
   if (opts.refs) refs = await opts.refs(refs as {relativePath: string; sha256: string}[], h.agentDir);
   const out = await h.invoke(params(gh, refs, opts.extra));
   assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
   assert.ok(out.r.problems.some(p => p.code === code), JSON.stringify(out.r.problems));
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 }
 
 // ---- evidence gate --------------------------------------------------------------------------------
@@ -101,10 +109,10 @@ test('a productRef outside the integration history is blocked', async t => { awa
 test('a suiteRef that does not exist is blocked', async t => { await expectBlocked(t, r => { r[0]!.suiteRef = 'e5'.repeat(20); }, 'REF_NOT_FOUND'); });
 test('an integrationRef that does not exist is blocked', async t => { await expectBlocked(t, () => {}, 'REF_NOT_FOUND', {extra: {integrationRef: 'f6'.repeat(20)}}); });
 test('a mutable ref like HEAD is rejected', async t => {
-  const gh = world(); const {h, herdr} = await harness(t, gh);
+  const gh = world(); const {h, tool} = await harness(t, gh);
   const out = await h.invoke(params(gh, await writeEvidence(h.agentDir), {integrationRef: 'HEAD'}));
   assert.equal(out.r.status, 'blocked');
-  assert.ok(out.r.problems.some(p => p.path === 'integrationRef'), JSON.stringify(out.r.problems)); noLaunch(herdr, gh);
+  assert.ok(out.r.problems.some(p => p.path === 'integrationRef'), JSON.stringify(out.r.problems)); noLaunch(tool, gh);
 });
 test('a missing log is blocked', async t => { await expectBlocked(t, () => {}, 'EVIDENCE_NOT_FOUND', {skipLogs: ['logs/11-AC101.log']}); });
 test('a log hash mismatch is blocked', async t => { await expectBlocked(t, r => { r[0]!.criteria[0]!.logSha256 = 'f'.repeat(64); }, 'LOG_HASH_MISMATCH'); });
@@ -138,7 +146,7 @@ test('Blocked, a duplicate Stage, a stale body and the wrong stage launch nothin
 
 test('valid evidence hands the open Epic to a new Verification session with the evidence pinned in the packet', async t => {
   const gh = world();
-  const {h, herdr, seen} = await harness(t, gh);
+  const {h, tool, seen} = await harness(t, gh);
   const refs = await writeEvidence(h.agentDir, r => { r[1]!.productRef = FEATURE_A; });
   const out = await h.invoke(params(gh, refs));
   assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
@@ -146,7 +154,7 @@ test('valid evidence hands the open Epic to a new Verification session with the 
   assert.deepEqual(gh.issues.get(10)!.labels.sort(), ['Scope: Epic', 'Stage: Verification', 'Type: Scaffold']);
   assert.equal(docOf(gh).stage, 'verification');
   assert.equal(gh.count('gh_issue_close_if_current') + gh.count('gh_issue_close'), 0);
-  assert.equal(herdr.tabCreates, 1);
+  assert.equal(tool.count('spawn'), 1);
   const resources = seen.packet!.resourceRefs as string[];
   assert.ok(resources.includes(`integration:${INTEGRATION}`), JSON.stringify(resources));
   for (const r of refs) assert.ok(resources.includes(`evidence:${r.relativePath}@sha256:${r.sha256}`));
@@ -154,16 +162,19 @@ test('valid evidence hands the open Epic to a new Verification session with the 
   assert.equal(data.testedOnIntegration, false, '#12 was tested on a pre-integration commit');
   assert.equal(data.evidenceChecked, 'refs-and-hashes-only', 'never reported as authenticated');
   assert.ok(!('verified' in data) && !('accepted' in data));
-  assert.match(herdr.calls.filter(c => c.command === 'agentPrompt').map(c => (c.args as {text: string}).text).join(), /検証（Verification）/);
+  assert.match(spawnCalls(tool)[0]!.stdin ?? '', /検証（Verification）/);
+  assert.equal(data.fqn, `sovereign.test-mac.host.${argValue(spawnCalls(tool)[0]!.args, '--name')}`);
+  assert.equal('tabId' in data, false);
+  assert.equal(argValue(spawnCalls(tool)[0]!.args, '--name'), 'verify-e10');
 });
 
 test('input with close/accept flags is rejected', async t => {
-  const gh = world(); const {h, herdr} = await harness(t, gh);
+  const gh = world(); const {h, tool} = await harness(t, gh);
   for (const extra of [{close: true}, {accepted: true}]) {
     const out = await h.invoke(params(gh, await writeEvidence(h.agentDir), extra));
     assert.equal(out.inputSchemaValid, false); assert.equal(out.r.status, 'blocked');
   }
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 });
 
 // ---- review follow-ups --------------------------------------------------------------------------
@@ -171,48 +182,49 @@ test('input with close/accept flags is rejected', async t => {
 test('a 40-hex prefix of a SHA-256 commit is not accepted as a full commit id', async t => {
   const full = 'ab'.repeat(32);
   const gh = world();
-  const {h, herdr} = await harness(t, gh, {commits: {exists: [full, SUITE], ancestors: [[SUITE, full]]}});
+  const {h, tool} = await harness(t, gh, {commits: {exists: [full, SUITE], ancestors: [[SUITE, full]]}});
   const refs = await writeEvidence(h.agentDir, r => { for (const x of r) { x.productRef = full; } });
   const out = await h.invoke(params(gh, refs, {integrationRef: full.slice(0, 40)}));
   assert.equal(out.r.status, 'blocked');
   assert.ok(out.r.problems.some(p => p.code === 'REF_NOT_FULL' && p.path === 'integrationRef'), JSON.stringify(out.r.problems));
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 });
 
 test('evidence paths must be normalized and free of "@" (the pinned packet entry stays unambiguous)', async t => {
   for (const bad of ['reports/./11.json', 'reports//11.json', 'reports/11@sha256:x.json']) {
-    const gh = world(); const {h, herdr} = await harness(t, gh);
+    const gh = world(); const {h, tool} = await harness(t, gh);
     const refs = await writeEvidence(h.agentDir);
     const out = await h.invoke(params(gh, [{...refs[0]!, relativePath: bad}, refs[1]]));
     assert.equal(out.r.status, 'blocked', bad);
     assert.ok(out.r.problems.some(p => p.path === 'evidenceRefs[0].relativePath'), `${bad}: ${JSON.stringify(out.r.problems)}`);
-    noLaunch(herdr, gh);
+    noLaunch(tool, gh);
   }
 });
 
 test('a resumed handoff still reports testedOnIntegration from the evidence', async t => {
   const gh = world();
-  const {h, herdr} = await harness(t, gh);
-  const prompt = herdr.onPrompt!;
-  let first = true;
-  herdr.onPrompt = async (p, text) => { if (first) { first = false; return; } await prompt(p, text); };
+  const seen: {packet?: Record<string, unknown>; startTurn?: boolean} = {startTurn: false};
+  const {h, tool} = await harness(t, gh, {}, seen);
   const refs = await writeEvidence(h.agentDir);
   const input = params(gh, refs);
+  // The new session was spawned with the prompt but has not started its turn yet.
   const paused = await h.invoke(input);
   assert.notEqual(paused.r.status, 'applied', JSON.stringify(paused.r));
-  herdr.onPrompt = prompt;
+  const first = spawnCalls(tool)[0];
+  assert.ok(first, 'the session was spawned with the prompt on the first call');
   // The started receipt arrives for the prompt that was already sent.
-  await prompt('w9:p2', herdr.calls.filter(c => c.command === 'agentPrompt').map(c => (c.args as {text: string}).text).at(-1)!);
+  await recordTurnStarted({packetPath: envArg(first.args, 'SCAFFOLD_HANDOFF')!, agentDir: h.agentDir, sessionId: 'verify-session', prompt: first.stdin ?? ''});
   const resumed = await h.invoke(input);
   assert.equal(resumed.r.status, 'applied', JSON.stringify(resumed.r));
   assert.equal((resumed.r.data as Record<string, unknown>).testedOnIntegration, true);
+  assert.equal(tool.count('spawn'), 1, 'resumed from the journal, not spawned again');
 });
 
 test('a missing write capability the handoff needs later stops before the evidence is even read', async t => {
   for (const op of ['gh_issue_edit_if_current', 'gh_issue_labels_if_current']) {
     const gh = world(); gh.operations = gh.operations.filter(o => o !== op);
-    const {h, herdr} = await harness(t, gh);
+    const {h, tool} = await harness(t, gh);
     const out = await h.invoke(params(gh, await writeEvidence(h.agentDir)));
-    assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'CAPABILITY_MISSING'), op); noLaunch(herdr, gh);
+    assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'CAPABILITY_MISSING'), op); noLaunch(tool, gh);
   }
 });
