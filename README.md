@@ -29,7 +29,7 @@
 依存・Wave適用は、読み取ったEpicへ計画を追加して保存できるかを外部変更前に確認します。最初から保存不能なら依存・Project・ラベルを変更せず拒否します。実行途中の本文変更などは最後の再読込で別途検査するため、途中で停止した場合は従来どおりpartial/unknownの記録を確認し、同じoperationIdで再開します。
 ## 工程とツール
 
-依頼は、setup の前に TBD（ラベル `Scope: TBD` の Issue）として記録し、TBD から Epic を作ります。Epicは `setup → specification → basic-design → implementation → verification → completed` と進みます。工程が変わるたびに、Herdrの新しいタブで別のPiセッションを起動して引き継ぎます。同じ会話の中でモードを切り替えることはしません。
+依頼は、setup の前に TBD（ラベル `Scope: TBD` の Issue）として記録し、TBD から Epic を作ります。Epicは `setup → specification → basic-design → implementation → verification → completed` と進みます。工程が変わるたびに、`kec-orb-tool spawn` で別の会話（子）を起こして引き継ぎます。同じ会話の中でモードを切り替えることはしません。
 
 | 工程 | ツール | 内容 |
 |---|---|---|
@@ -81,11 +81,11 @@
 
 ### 下位工程セッションの監視
 
-引き継ぎが完了すると、親セッションはその下位 pane を60秒ごとに確認します（Herdr 0.9.1 か 0.9.5／protocol 22 のときだけ）。
+引き継ぎが完了すると、親セッションは下位の会話（子の FQN）を60秒ごとに確認します。状態は `kec-orb-tool state` で読み、続きの指示は `kec-orb-tool msg send` で送ります。
 
-- pane が消えた、pi が終了した、確認・入力待ち、エラー停止、返事待ち・完了のときは、親TUIに通知します。同じ状態で通知を繰り返すことはありません。
-- 別のセッションが動いている pane（pane ID が使い回された場合など）には送らず、監視を終えます。
-- Herdr がその pane のセッションを報告しないときは、自動の「続けて」だけを止め、そのことを一度通知します。ほかの通知は出します。
+- 子が消えた（`gone`）、pi が終了した、確認・入力待ち、エラー停止、返事待ち・完了のときは、親TUIに通知します。同じ状態で通知を繰り返すことはありません。
+- 子の状態が引き継いだ会話のものだと確かめられないときは、「続けて」を送らず、そのことを一度通知します。
+- 子の状態を読めないとき（`kec-orb-tool state` の失敗・`unknown`）は、その回は何もせず、3回続けて読めなかったら一度通知します。
 - 一時的な API エラー（429・5xx・overloaded・接続エラーなど）で止まったときだけ、1分→5分→15分あけて最大3回「続けて」を送ります。送る直前に、同じエラーで止まったままかを確かめます。
 - usage limit・認証・400系のエラーは通知だけです。下位のセッションログの形式（version 3）が違う場合も、自動では送りません。
 - 監視台帳は `<scaffoldDir>/state/watches.json`（未指定時は `<agentDir>/deterministic-scaffold/state/watches.json`） です。監視するのは、引き継いだ本人のセッションだけです。同じセッションを開き直すと、監視を再開します。
@@ -94,7 +94,7 @@
 
 - Pi 1.x、deterministic-gh 0.13.0以上（`gh_labels_list`、ラベル絞り込み、`*_if_current`）
 - 引き継ぎには次が必要です。
-  - Herdr 0.9.1 または 0.9.5（protocol 22。0.9.5 は `tab create` 直後の `pane process-info` が一瞬 `pane_not_found` を返すので、最大2秒待ち直す）
+  - `kec-orb-tool`（`spawn`・`state`・`msg`・`name`・`notify` を使います。ホストでは実行係、箱の中ではコンテナの `kec-orb-tool`）
   - pi-profileの scaffold 用 Profile（`developer` か `roblox-game`。これ以外の Profile からは引き継げません）
   - owner policy（`<scaffoldDir>/policy.json`、未指定時は `<agentDir>/deterministic-scaffold/policy.json`、`authMode: "file-backed"`と、許可するモデルtuple）。`repos`のキーは`OWNER/REPO`か、そのオーナー配下の全リポジトリを表す`OWNER/*`です。両方あれば`OWNER/REPO`を優先します。それ以外のワイルドカードは使えません。
   - 各リポジトリのエントリには、任意で`agentDecisionStages`（旧形式：`"implementation"`・`"verification"`）を書けます。
@@ -114,7 +114,7 @@
 - 引き継ぎの受け手は、送り手と同じProfile（id）で起動していれば受け付けます。Profileの指示文が送り手の開始後に変わっていても止めず、受領（`ready.json`）に両方のdigestを残し、結果の`data.profileChanged`で知らせます。cwd・アカウント・必要なツール・固定した文書の検査はそのままです。
 - GitHubへの書き込みは、deterministic-ghのTUI承認か、所有者が置いたdeterministic-ghの許可ファイルを経由する必要があります。deterministic-scaffoldは許可ファイルを作りません。
 
-新しいPiは、送り手と同じProfileで`env PI_CODING_AGENT_DIR=<dir> DETERMINISTIC_SCAFFOLD_DIR=<dir> PI_BROWSER_ACCOUNT=<account> pi-profile launch --profile <送り手のid> -- --scaffold-handoff <packet>`として起動します（`env` の値は送り手のもの）。既存のタブを閉じたり、相手のセッションを止めたりはしません。scaffold-watchdog が止まった工程を再開するときも、`developer` 以外の Profile なら同じ Profile で起動し直します（pi は `env PI_CODING_AGENT_DIR=<dir> PI_BROWSER_ACCOUNT=<account> pi-profile launch --profile <id> -- --session <path>`、Claude は `claude-dev --scaffold-profile=<id> --resume <id>`）。pi の `<dir>` は工程を見つけた scaffold の置き場所（`~/.pi/agent*/deterministic-scaffold`）の親で、アカウントもそこから決めます。置き場所が `~/.pi/agent*` の下に無いときは `PI_CODING_AGENT_DIR` を付けず、アカウントは kuno です（0.7.0）。
+新しいPiは、`kec-orb-tool spawn --agent pi --in host|box ...` で起こします（依頼文は標準入力から渡し、`--env SCAFFOLD_HANDOFF=<packet>` で packet を渡します）。送り手と同じProfile（`--profile`）とアカウント（`--account`）を引き継ぎ、`DETERMINISTIC_SCAFFOLD_DIR` は `--env` で渡します。受け手は環境変数 `SCAFFOLD_HANDOFF` を先に読み、無ければ `--scaffold-handoff` のフラグを読みます（フラグは当面残します）。既存の会話を閉じたり、相手のセッションを止めたりはしません。scaffold-watchdog が止まった工程を起こし直すときは、`kec-orb-tool spawn --agent <pi|claude> --in host --cwd <作業フォルダ> --name <名前> --resume <会話 ID> --prompt none --account <口座>`（Profile があれば `--profile <id>`）で、同じ会話を開きます。口座は環境変数 `SCAFFOLD_WATCHDOG_ACCOUNT`、無ければ置き場所の agent ディレクトリの口座、無ければ kuno です。
 
 ## 範囲外
 
@@ -131,11 +131,11 @@
 
 ## scaffold-watchdog（止まった工程の自動回復）
 
-`bin/scaffold-watchdog` は、工程のペインが止まったときに人を介さず回復させる常駐です。launchd から1分ごとに `--once` で起動します（plist は dotfiles の `scripts/launchd/com.kendrickmalar.scaffold-watchdog.plist`）。通知はしません。処理はすべて `~/.local/state/scaffold-watchdog.log`（JSON Lines）に残し、毎回ディスクの空きも記録します。
+`bin/scaffold-watchdog` は、工程のペインが止まったときに人を介さず回復させる常駐です。launchd から1分ごとに `--once` で起動します（plist は dotfiles の `scripts/launchd/com.kendrickmalar.scaffold-watchdog.plist`）。通知は、箱の中で消えた工程を知らせる1件（`kec-orb-tool notify`）だけです。処理はすべて `~/.local/state/scaffold-watchdog.log`（JSON Lines）に残し、毎回ディスクの空きも記録します。
 
 - 見る対象: 各 scaffold dir の handoff 記録（`state/*/*/handoff/*/packet.json` と `ready.json`）。Pi（`~/.pi/agent*/deterministic-scaffold`）と Claude（`~/.claude/scaffold/deterministic-scaffold`）の両方です。14日より古い handoff は見ません
-- ペインの特定: 全 herdr セッション（`herdr session list --json`）の `pane list` で、セッションが一致するペインを探します
-- 起動し直した会話への結び直し: 記録上の会話が見つからず、全セッションが読めたときは、後継の会話を探します。候補は、同じ種別（pi/Claude）で cwd が packet と同じ、他の工程や親が持っていない、handoff より後に作られた会話です（作成時刻は Pi のファイル名か UUIDv7 から）。結び直すのは引き継ぎのタブ（label `scaffold-<nonceSha256 の先頭12桁>`）にある会話だけです。1つなら以後それを追い、`rebound`（`from`・`to`・ペイン）をログに出します。複数なら `rebind-ambiguous` を出して何もしません。タブの外で cwd だけ一致する会話は、人が別の作業で開いたものかもしれないので結び直さず、`rebind-candidate-outside-tab`（会話 ID とペイン）を一度だけ出します
+- 工程の特定: 引き継ぎの記録（`ready.json` の `fqn`）と、名簿（`kec-orb-tool name list --kind sovereign`）の工程の名前（`spec|design|impl|verify-e<N>` の形）で見つけます。状態は `kec-orb-tool state` で、まとめて読みます。
+- 会話の結び直し: 今の版では、タブの label で後継の会話を探して結び直すことはしません。子は FQN で指し、起こし直しは同じ FQN と `--resume` の同じ会話で行います。
 - 完了の判定: `gh issue view` で Epic の Stage ラベルを読みます。閉じているか、ラベルが対象より後の工程なら、その工程は二度と触りません（`retired`）。前の工程のラベルのまま（引き継ぎ直後でラベルが追いついていない）なら監視を続け、`stage-not-yet` を一度だけ出します。工程でないラベルも外さず `stage-unknown` を出します。理由なしで `retired` になった古い state は再判定し、外れなければ `unretired` を出して戻します。読めないときは何もしません
 
 | 状況 | 処理 |
@@ -144,35 +144,18 @@
 | 上の idle で、その会話の pi-subagents の async run が動いている（running/queued で status.json が10分以内に更新、または runner の pid が生存） | 送らない。回数も使わない。`waiting-child`（run id）を状態が変わったときだけ出す |
 | 上の idle で、run が親の最後の発話より後に終わっている | 「続けて」の代わりに「子 run <id> は <時刻> に完了済みです…保存された結果を読んで続けてください」を送る（上限は同じ） |
 | 一時エラー | 親の pi が生きていれば親内の監視（`watch/watcher.ts`）に任せる。居なければ同じ `decide()` で再開する |
-| pi・Claude が消えてシェルだけ残った | `env [PI_CODING_AGENT_DIR=<dir>] PI_BROWSER_ACCOUNT=<account> pi --session <path>`（shim 経由。Profile があれば `pi-profile launch`）または `claude --resume <id>` を打つ。3回まで、5分おき |
+| 子が消えた（`gone`、ホストの子） | 起こす前に状態がまだ `gone` かを確かめ、`kec-orb-tool spawn --in host --resume <会話 ID>` で起こし直す。3回まで、5分おき |
+| 子が消えた（`gone`、箱の子） | 起こし直さない。箱の工程が消えたことを、`kec-orb-tool notify` で1件知らせる |
 | 仕様策定の idle、Esc での中断、回復しないエラー、ペイン消失 | ログだけ |
 | pi-subagents の runner が死んだ run | `SCAFFOLD_WATCHDOG_SUBAGENTS_RECONCILE` のスクリプトを毎回呼ぶ（failed にして結果ファイルで親へ届く） |
 
-送る直前に、ペインの revision・状態・セッションが観測時と同じかを確かめます。違えば送りません。`--dry-run` は判断をログに書くだけです。常駐の state ファイルは読むだけで書かず、自分の記憶は隣の `<state>.dry-run` に置きます。
+送る直前に、子の状態の seq（revision）が観測時と同じで、まだ落ち着いた状態（`idle`・`done`）のままかを `kec-orb-tool state` で確かめます。違えば送りません。`--dry-run` は判断をログに書くだけです。常駐の state ファイルは読むだけで書かず、自分の記憶は隣の `<state>.dry-run` に置きます。
 
-環境変数: `SCAFFOLD_WATCHDOG_ROOTS`（`pi=/abs,claude=/abs`）、`SCAFFOLD_WATCHDOG_STATE`、`SCAFFOLD_WATCHDOG_LOG`、`SCAFFOLD_WATCHDOG_HERDR`、`SCAFFOLD_WATCHDOG_GH`、`SCAFFOLD_WATCHDOG_CLAUDE_COMMAND`、`SCAFFOLD_WATCHDOG_SUBAGENTS_RECONCILE`、`SCAFFOLD_WATCHDOG_SUBAGENT_RUNS`（既定は `<TMPDIR>/pi-subagents-uid-<uid>/async-subagent-runs`。TMPDIR が無ければ `getconf DARWIN_USER_TEMP_DIR`）。run の持ち主は status.json の `sessionId`（親の会話ファイル）で決めます。Claude の工程は対象外です。
+環境変数: `SCAFFOLD_WATCHDOG_ROOTS`（`pi=/abs,claude=/abs`）、`SCAFFOLD_WATCHDOG_STATE`、`SCAFFOLD_WATCHDOG_LOG`、`SCAFFOLD_WATCHDOG_KEC_ORB_TOOL`（`kec-orb-tool` の場所）、`SCAFFOLD_WATCHDOG_ACCOUNT`（起こし直すときの口座）、`SCAFFOLD_WATCHDOG_GH`、`SCAFFOLD_WATCHDOG_CLAUDE_COMMAND`、`SCAFFOLD_WATCHDOG_SUBAGENTS_RECONCILE`、`SCAFFOLD_WATCHDOG_SUBAGENT_RUNS`（既定は `<TMPDIR>/pi-subagents-uid-<uid>/async-subagent-runs`。TMPDIR が無ければ `getconf DARWIN_USER_TEMP_DIR`）。run の持ち主は status.json の `sessionId`（親の会話ファイル）で決めます。Claude の工程は対象外です。
 
-## scaffold-orchestrator-wait（orchestrator の見守りの待ち）
+## scaffold-orchestrator-wait（0.16.0 で削除）
 
-`bin/scaffold-orchestrator-wait <状態ファイル>` は、scaffold-orchestrator が見守りの `sleep 300` の代わりに呼ぶ待ちです（0.11.0。箱のタブは 0.12.0）。LLM を使わずに herdr を読み、orchestrator が行動すべき変化があればすぐ、なければ5分で終わります。orchestrator はこのコマンドが終わった知らせで起きます。設計は `docs/superpowers/specs/2026-11-11-orchestrator-wait-design.md`・`2026-11-15-orchestrator-wait-box-design.md`・`2026-11-18-orchestrator-wait-manager-design.md`（0.14.0）。
-
-- 読むのは herdr だけです（`session list --json`・`pane list`・`tab list`。箱のタブは `kec-orb ssh <箱名>` で箱の中の herdr の `pane list`・`tab list` を1回の接続で読みます）。GitHub は読まず、pane へ入力しません。状態ファイル（`~/.local/state/scaffold-orchestrator/<名前>-<ハッシュ>.json`）は読むだけで、書くのは隣の `<状態ファイル>.wait.json`（前回の記録）だけです。
-- 対象は、`status` が `launching`・`running`・`waiting`・`cleanup_waiting` のタブです。ホストのタブは `socket` と `pane` の組、箱のタブ（`box` のあるタブ）は箱名と `pane` の組で区別します。箱名は kec-orb の名前の規則に合うものだけを読み、合わなければ `timeout` の行に添えます。`pane` の無い箱のタブは読みません。
-- 箱のタブ: 本体・manager の見分け方はホストと同じです。片付け待ちでは、箱の中とホストのセッション（`socket` と `previous` の `socket`）の両方から `working` がいなくなったら起こします。箱へつながらない（`kec-orb ssh` が 255 など）間は起こさず、`timeout (errors: …)` に添えます。
-- 起こす変化（前回の記録と比べて）: 本体（タブの `pane` と、工程のタブ `spec|design|impl|verify|setup-e<N>…` の agent）が `blocked` になった・`idle`/`done` になった、記録した pane・セッションが消えた、工程のタブの本体が消えた、`cleanup_waiting` のタブの全セッションから `working` の agent がいなくなった。manager のタブ（`impl|verify-mgr-f…`）の agent の変化では起こしません。記録の無い新しいタブは、最初から `blocked` かいないときだけすぐ起こします。
-- 出力: 変化1件を1行（例 `Epic #12 w1:p1 working->blocked`）。時間切れは `timeout`、読み取りの失敗があれば `timeout (errors: …)`。どちらも終了コード0。引数が無い・状態ファイルが最初に読めないときは終了コード2。herdr の一時的な失敗では途中で終わりません。
-- 環境変数: `SCAFFOLD_ORCH_WAIT_HERDR`（既定 `herdr`）、`SCAFFOLD_ORCH_WAIT_KEC_ORB`（既定 `kec-orb`）、`SCAFFOLD_ORCH_WAIT_INTERVAL_MS`（既定 `5000`）、`SCAFFOLD_ORCH_WAIT_MAX_MS`（既定 `300000`）、`SCAFFOLD_ORCH_WAIT_WATCHDOG_LOG`（manager のモードだけ。下）。
-
-### scaffold-manager がいる Epic（0.14.0）
-
-Epic ごとに箱の中へ scaffold-manager を置く運用のための変更です。manager は scaffold と同じ herdr セッションの長く動くタブ `mgr-e<Epic番号>`（同名があれば `-<4桁16進>`）で動き、工程のタブを見守ります。止まった工程への「続けて」と起こし直しは、今までどおり scaffold-watchdog が行います。
-
-- 通常のモード: タブのセッション（箱のタブは箱の中）に、label の全体が `^mgr-e<N>(-[0-9a-f]{4})?$`（`<N>` はそのタブの `epics` のどれか）のタブがあり、そこに agent がいれば、そのタブの本体は manager の agent だけです。工程のタブの agent の変化では起こしません。manager の agent が消えた、またはタブが消えたら、`Epic #12 <pane> gone` の1行で起こします。manager のタブが無ければ今までどおり（工程のタブが本体）です。片付け待ち（`cleanup_waiting`）の `working` の判定（0.15.0）は、状態ファイルのタブに `workspace` が無ければ今までどおりセッション全体の pane を見ます。`workspace` があれば、タブ自身のセッションでは、その Epic の space（タブの `workspace` と、同じセッションの `previous` の `workspace`）の pane だけを見ます。古い `previous` のセッションは今までどおり全体を見ます。
-- manager のモード: `bin/scaffold-orchestrator-wait --manager <要約ファイル>`。要約ファイルは JSON で、少なくとも `epic`（整数）と `repo`（`owner/name`）を持ちます（読むだけ。記録は隣の `<要約ファイル>.wait.json` に書きます）。
-  - 見る相手は、自分のセッション（`HERDR_SOCKET_PATH`、無ければ herdr の既定）の、label が工程のタブの規則（`(setup|spec|design|impl|verify)-e<epic>(-r[0-9]+)?(-[0-9a-f]{4})?`）に合うタブの agent です。自分の pane（`HERDR_PANE_ID`）は見ません。
-  - 起こす変化は通常のモードと同じです（`blocked`・`idle`/`done`、工程のタブの本体が消えた、記録の無い新しいタブが最初から `blocked`）。manager の pane は固定の本体を持たないので、記録の無い「いない」だけの判定は使いません。
-  - 加えて、watchdog のログ（`SCAFFOLD_ORCH_WAIT_WATCHDOG_LOG`。既定は箱の `/home/dev/work/.kec-orb/logs/scaffold-watchdog.log`、無ければホストの `~/.local/state/scaffold-watchdog.log`）に、前回より後に `repo` と `epic` が要約と一致し、`event` が `prompted`・`awaiting-human`・`stage-exhausted`・`missing`・`blocked`・`retired` の行が足されたら、`watchdog <event> <stage>` の1行で起こします。最初の読みでログにあった行は「前回」に入れます。読み位置はバイトではなく、処理済みの最新の `at` とその時刻の行で記録するので、ログの回転（`.1` への移動）の後も同じ行で二度起こしません。ログが無い・読めないときは起こさず、`timeout (errors: watchdog log: …)` に添えます。
-  - 出力・終了コード・時間切れ・間隔は通常のモードと同じです。
+`bin/scaffold-orchestrator-wait` は 0.16.0 で消しました（herdr を読む待ちと、manager のモード）。工程の変化の待ちは `kec-orb-tool wait [<FQN>…] [--timeout <期間>]` に替わります。変化を1件1行で出し、既定は5分で終わります。背景で流し、終わりの知らせで起きます。watchdog のログを見て起こす機能は引き継いでいません。設計の経緯は `docs/superpowers/specs/` の 2026-11-11・11-15・11-18 の orchestrator-wait の記録に残しています。
 
 ## 開発と検証
 
@@ -184,10 +167,7 @@ npm test
 
 いずれのスクリプトも、合成したHOMEと偽の`gh`・ループバックのモデルで動きます。実際のGitHubには触れません。
 
-- **実Piでの確認**：`python3 scripts/test-native-pi.py --deterministic-gh <deterministic-gh 0.13.0以上>`
-- **Herdr実機での引き継ぎ**：`python3 scripts/test-native-handoff.py --deterministic-gh <deterministic-gh> --pi-profile <pi-profile>`
-- **Herdr実機での下位監視**：`python3 scripts/test-native-watch.py --deterministic-gh <deterministic-gh> --pi-profile <pi-profile>`。一時的なエラーへの「続けて」が1回だけ届くこと、親の `/reload` 後もタイマーが1本であること、下位の `/new` で送らずに監視が終わることを確かめます。60秒ごとの確認を待つため、10分ほどかかります。
-- **全工程を通す試験**：`python3 scripts/test-native-workflow.py --deterministic-gh <deterministic-gh> --pi-profile <pi-profile>`
-  - Herdrを使う3つは、専用のherdr session `pst`で実行します。終了後にセッションを停止し、一時ディレクトリを削除します。
+- **棚卸しの検査**：`node scripts/check-herdr-calls.mjs`。herdr を呼ぶ行が無いことを確かめます。残す行は `scripts/check-herdr-calls.allow` に理由つきで書きます（当たりが無ければ終了 0）。
+- 実 Pi・実 herdr を使う試験（`scripts/test-native-*.py`）は 0.16.0 で消しました。今の版に、実機で引き継ぎを確かめる試験はありません。
 
 起動中のPiは、deterministic-ghやdeterministic-scaffoldを入れ替えたら再起動しないと新しい版を読み込みません。
