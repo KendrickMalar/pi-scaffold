@@ -3,7 +3,6 @@
 import {decide, type WatchEntry} from '../watch/decide.js';
 import {STAGE_LABELS, stageLabelName} from '../core/label-policy.js';
 import {STAGES} from '../core/contracts.js';
-import {resolveBrowserAccount} from '../core/browser-account.js';
 import type {ChildRun, Target, TargetObservation, TargetState, WatchdogAction} from './types.js';
 
 export const IDLE_GRACE_MS = 300_000;
@@ -17,16 +16,12 @@ export const NUDGE_PROMPT = 'scaffold-watchdog: 工程が完了していない�
 export const CHILD_STALE_MS = 600_000;
 const RUNNING_STATES = new Set(['running', 'queued']);
 export const childDonePrompt = (ids: string[], at: number): string => `scaffold-watchdog: 子 run ${ids.join('、')} は ${new Date(at).toISOString()} に完了済みです（完了の知らせが届いていない可能性）。保存された結果を読んで続けてください。`;
-/** Values typed into a shell must not need quoting beyond plain single quotes. */
-const SAFE_SHELL_VALUE = /^[A-Za-z0-9._\/:@+-]+$/;
 
-export interface PlanOptions { claudeCommand?: string; piCommand?: string; piProfileCommand?: string }
-
-export function planTarget(target: Target, obs: TargetObservation, state: TargetState, now: number, opts: PlanOptions = {}): {actions: WatchdogAction[]; next: TargetState} {
+export function planTarget(target: Target, obs: TargetObservation, state: TargetState, now: number): {actions: WatchdogAction[]; next: TargetState} {
   const s: TargetState = {...state, watch: {...state.watch}};
   const actions: WatchdogAction[] = [];
   const log = (event: string, detail?: string) => actions.push(detail === undefined ? {type: 'log', event} : {type: 'log', event, detail});
-  /** Logs only when the situation changed since the last logged one, so a stuck pane does not fill the log. */
+  /** Logs only when the situation changed since the last logged one, so a stuck session does not fill the log. */
   const logOnce = (key: string, event: string, detail?: string) => { if (s.loggedKey === key) return; s.loggedKey = key; log(event, detail); };
   if (s.retired && s.retiredReason) return {actions, next: s};
 
@@ -50,30 +45,27 @@ export function planTarget(target: Target, obs: TargetObservation, state: Target
 
   const pane = obs.pane;
   switch (pane.kind) {
-    case 'missing': logOnce('missing', 'missing'); break;
-    case 'outside-tab': logOnce(`outside-tab:${pane.candidates.join(',')}`, 'rebind-candidate-outside-tab', pane.candidates.join(', ')); break;
-    case 'ambiguous': logOnce(`ambiguous:${pane.paneIds.join(',')}`, 'rebind-ambiguous', pane.paneIds.join(',')); break;
-    case 'replaced': logOnce(`replaced:${pane.socket}:${pane.paneId}`, 'replaced', `${pane.paneId} now runs another session`); break;
-    case 'shell': {
+    case 'gone': {
+      if (pane.place === 'box') {
+        logOnce('gone-box', 'gone-box', `${target.fqn} is gone in a box; not relaunched`);
+        actions.push({
+          type: 'notify', key: `gone.${target.fqn}`,
+          title: `Epic #${target.epicIssue} の stage が消えました`,
+          body: `${target.targetStage}（${target.repo ?? 'repo 未定'}）の ${target.fqn} が見つかりません。箱の stage は自動で起こし直しません。`,
+        });
+        break;
+      }
       if (s.relaunches >= MAX_RELAUNCH) { logOnce('relaunch-exhausted', 'relaunch-exhausted'); break; }
       if (s.lastRelaunchAt !== undefined && now - s.lastRelaunchAt < RELAUNCH_GAP_MS) break;
-      const value = target.agent === 'pi' ? s.lastSeen?.sessionPath : target.sessionId;
-      if (!value) { logOnce('relaunch-unknown-session', 'relaunch-unknown-session'); break; }
-      if (!SAFE_SHELL_VALUE.test(value)) { logOnce('relaunch-refused', 'relaunch-refused', value); break; }
-      if (target.agentDir !== undefined && !SAFE_SHELL_VALUE.test(target.agentDir)) { logOnce('relaunch-refused', 'relaunch-refused', target.agentDir); break; }
-      // A stage outside the default Profile resumes in its own Profile (the id is from the fixed allowlist, so unquoted).
-      // A Pi stage keeps its account: its agent directory and the Chrome profile of its playwright-browser MCP.
-      const profile = target.profileId;
-      const piEnv = `env ${target.agentDir !== undefined ? `PI_CODING_AGENT_DIR='${target.agentDir}' ` : ''}PI_BROWSER_ACCOUNT=${resolveBrowserAccount({}, target.agentDir)} `;
-      const command = target.agent === 'pi'
-        ? piEnv + (profile ? `${opts.piProfileCommand ?? 'pi-profile'} launch --profile ${profile} -- --session '${value}'` : `${opts.piCommand ?? 'pi'} --session '${value}'`)
-        : `${opts.claudeCommand ?? 'claude'}${profile ? ` --scaffold-profile=${profile}` : ''} --resume '${value}'`;
+      if (target.cwd === '') { logOnce('relaunch-unknown-cwd', 'relaunch-unknown-cwd', target.fqn); break; }
       s.relaunches += 1; s.lastRelaunchAt = now; delete s.loggedKey;
-      actions.push({type: 'relaunch', socket: pane.socket, paneId: pane.paneId, command});
+      actions.push({
+        type: 'relaunch', fqn: target.fqn, name: target.fqn.slice(target.fqn.lastIndexOf('.') + 1), agent: target.agent,
+        cwd: target.cwd, sessionId: target.sessionId, ...(target.profileId ? {profileId: target.profileId} : {}),
+      });
       break;
     }
     case 'agent': {
-      s.lastSeen = {socket: pane.socket, paneId: pane.paneId, ...(pane.sessionPath ? {sessionPath: pane.sessionPath} : s.lastSeen?.sessionPath ? {sessionPath: s.lastSeen.sessionPath} : {})};
       if (pane.revision !== s.lastRevision) { s.lastRevision = pane.revision; s.revisionChangedAt = now; }
       if (pane.status === 'working') { delete s.loggedKey; break; }
       if (pane.status === 'blocked') { logOnce('blocked', 'blocked'); break; }
@@ -83,7 +75,7 @@ export function planTarget(target: Target, obs: TargetObservation, state: Target
       if (tail?.kind === 'error') {
         if (!tail.transient) { logOnce(`error:${tail.at}`, 'error', tail.message); break; }
         if (obs.ownerAlive) { logOnce(`delegated:${tail.at}`, 'transient-delegated'); break; }
-        transient(target, s, tail, pane, now, actions, log);
+        transient(target, s, tail, pane.revision, now, actions, log);
         break;
       }
       if (tail?.kind === 'stopped' && tail.reason === 'aborted') { logOnce(`aborted:${tail.at}`, 'aborted'); break; }
@@ -93,7 +85,7 @@ export function planTarget(target: Target, obs: TargetObservation, state: Target
       if (live.length) { logOnce(`waiting-child:${live.join(',')}`, 'waiting-child', live.join(',')); break; }
       const done = tail ? children.filter(c => !RUNNING_STATES.has(c.state) && endOf(c) > tail.at).sort((a, b) => endOf(a) - endOf(b) || a.id.localeCompare(b.id)) : [];
       const text = done.length ? childDonePrompt(done.map(c => c.id), endOf(done[done.length - 1]!)) : NUDGE_PROMPT;
-      nudge(target, s, tail ? `t:${tail.at}` : `r:${pane.revision}`, pane, now, actions, logOnce, text);
+      nudge(target, s, tail ? `t:${tail.at}` : `r:${pane.revision}`, pane.revision, now, actions, logOnce, text);
       break;
     }
   }
@@ -115,17 +107,18 @@ function childRunning(c: ChildRun, now: number): boolean {
   return (c.lastUpdate !== undefined && now - c.lastUpdate < CHILD_STALE_MS) || c.pidAlive === true;
 }
 
-function transient(target: Target, s: TargetState, tail: {at: number; message: string; transient: boolean; kind: 'error'}, pane: {socket: string; paneId: string; revision: number}, now: number, actions: WatchdogAction[], log: (e: string, d?: string) => void): void {
-  const entry: WatchEntry = {ownerSessionId: target.ownerSessionId ?? '', paneId: pane.paneId, tabId: '', workspaceId: '', targetSessionId: target.sessionId, cwd: target.cwd, repo: target.repo, epicIssue: target.epicIssue, targetStage: target.targetStage, addedAt: ''};
+function transient(target: Target, s: TargetState, tail: {at: number; message: string; transient: boolean; kind: 'error'}, revision: number, now: number, actions: WatchdogAction[], log: (e: string, d?: string) => void): void {
+  // The stage watcher's decide() reads only the Epic and stage for its notice text; the pane fields are not used.
+  const entry: WatchEntry = {ownerSessionId: target.ownerSessionId ?? '', paneId: '', tabId: '', workspaceId: '', targetSessionId: target.sessionId, cwd: target.cwd, repo: target.repo ?? '', epicIssue: target.epicIssue, targetStage: target.targetStage, addedAt: ''};
   const r = decide(entry, s.watch, {kind: 'idle', tail, sessionConfirmed: true}, now);
   s.watch = r.next;
   for (const a of r.actions) {
     if (a.type === 'notify') log('transient', a.text);
-    else if (a.type === 'prompt') actions.push({type: 'prompt', socket: pane.socket, paneId: pane.paneId, text: a.text, revision: pane.revision, reason: 'transient'});
+    else if (a.type === 'prompt') actions.push({type: 'nudge', fqn: target.fqn, text: a.text, revision});
   }
 }
 
-function nudge(target: Target, s: TargetState, stopKey: string, pane: {socket: string; paneId: string; revision: number}, now: number, actions: WatchdogAction[], logOnce: (k: string, e: string, d?: string) => void, text: string): void {
+function nudge(target: Target, s: TargetState, stopKey: string, revision: number, now: number, actions: WatchdogAction[], logOnce: (k: string, e: string, d?: string) => void, text: string): void {
   if (target.targetStage === 'specification') { logOnce('awaiting-human', 'awaiting-human'); return; }
   if (now - (s.revisionChangedAt ?? now) < IDLE_GRACE_MS) return;
   if (s.nudges >= MAX_NUDGES_PER_STAGE) { logOnce('stage-exhausted', 'stage-exhausted'); return; }
@@ -133,5 +126,5 @@ function nudge(target: Target, s: TargetState, stopKey: string, pane: {socket: s
   if (s.stopNudges >= MAX_NUDGES_PER_STOP) { logOnce(`nudge-exhausted:${stopKey}`, 'nudge-exhausted'); return; }
   if (s.lastNudgeAt !== undefined && now - s.lastNudgeAt < NUDGE_RETRY_MS) return;
   s.nudges += 1; s.stopNudges += 1; s.lastNudgeAt = now; delete s.loggedKey;
-  actions.push({type: 'prompt', socket: pane.socket, paneId: pane.paneId, text, revision: pane.revision, reason: 'nudge'});
+  actions.push({type: 'nudge', fqn: target.fqn, text, revision});
 }
