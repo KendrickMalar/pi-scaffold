@@ -20,7 +20,7 @@ import {unsafeLaunchValues} from '../src/handoff/launcher.js';
 import {renderEpicBlock} from '../src/core/epic-render.js';
 import {labelDefinitions} from '../src/core/label-definitions.js';
 import {createHarness, loadToolModule} from './helpers/harness.js';
-import {FakeHerdr} from './helpers/fake-herdr.js';
+import {argValue, createFakeKecOrbTool, envArg} from './helpers/fake-kec-orb-tool.js';
 import {FakeDeterministicGh} from './helpers/fake-deterministic-gh.js';
 import {WORKFLOW_ID, OPERATION_ID, initialDoc, populatedDoc} from './helpers/docs.js';
 
@@ -148,8 +148,8 @@ test('explicit watch root is shared, retries survive re-upsert and the legacy ro
 });
 
 test('uncreated explicit watch ledger emits no warning and another owner watch is not acted on', async t => {
-  const f = await fixture(t), r = new Registry(f.agentDir, f.scaffoldDir), herdr = new FakeHerdr(), notices: string[] = [];
-  const watcher = new StageWatcher({ownerSessionId: 'parent', registry: r, herdr, readTail: async () => { throw new Error('foreign watch must never be read'); }, notify: text => { notices.push(text); }, now: () => 0});
+  const f = await fixture(t), r = new Registry(f.agentDir, f.scaffoldDir), tool = createFakeKecOrbTool(), notices: string[] = [];
+  const watcher = new StageWatcher({ownerSessionId: 'parent', registry: r, tool, readTail: async () => { throw new Error('foreign watch must never be read'); }, notify: text => { notices.push(text); }, now: () => 0});
   t.after(async () => watcher.stop());
   assert.deepEqual(await r.load(), {records: [], corrupt: false});
   await watcher.resume(); await watcher.tick();
@@ -157,7 +157,7 @@ test('uncreated explicit watch ledger emits no warning and another owner watch i
   await r.upsert(entry('w9:p3', 'other-owner'));
   const before = await readFile(r.path);
   await watcher.tick();
-  assert.deepEqual(await readFile(r.path), before); assert.deepEqual(herdr.calls, []); assert.deepEqual(notices, []);
+  assert.deepEqual(await readFile(r.path), before); assert.deepEqual(tool.calls, []); assert.deepEqual(notices, []);
   assert.equal(r.path, join(f.scaffoldDir, 'state', 'watches.json'));
 });
 
@@ -231,30 +231,29 @@ test('receiver accepts explicit scaffoldDir, writes matching ready/started recei
   for (const input of [{...f.input, scaffoldDir: f.legacy}, {...f.input, agentDir: f.home}, {...f.input, sessionEntries: [profile('reviewer')]}]) assert.equal((await acceptStartupPacket(input)).ok, false);
 });
 
-test('launch safety checks include explicit auth and scaffoldDir values', () => {
-  for (const field of ['agentDir', 'scaffoldDir'] as const) {
-    for (const value of ["/x/';touch INJECTED;#", '/x/$(id)', '/x/a b', '/x/\nbad']) {
-      const values = {packetPath: '/safe/packet.json', agentDir: '/safe/auth', scaffoldDir: '/safe/shared', [field]: value};
-      assert.ok(unsafeLaunchValues(values).includes(field), `${field} injection must be refused`);
-    }
+test('launch safety checks include the explicit scaffoldDir value (spawn args carry no auth directory any more)', () => {
+  for (const value of ["/x/';touch INJECTED;#", '/x/$(id)', '/x/a b', '/x/\nbad']) {
+    const values = {name: 'spec-e10', packetPath: '/safe/packet.json', place: {in: 'host' as const, cwd: '/safe/repo'}, scaffoldDir: value};
+    assert.ok(unsafeLaunchValues(values).includes('scaffoldDir'), `scaffoldDir injection must be refused: ${value}`);
   }
 });
 
 for (const tamper of ['none', 'nonceSha256', 'packetSha256'] as const) {
 test(`real handoff driver propagates auth/scaffoldDir and verifies receipts: ${tamper}`, async t => {
-  const f = await fixture(t), gh = new FakeDeterministicGh().seedLabels(labelDefinitions()).enableProposals(), herdr = new FakeHerdr();
+  const f = await fixture(t), gh = new FakeDeterministicGh().seedLabels(labelDefinitions()).enableProposals(), tool = createFakeKecOrbTool();
   gh.add({number: 10, title: '合成の目的', body: renderEpicBlock(initialDoc()), labels: ['Type: Scaffold', 'Scope: Epic'], state: 'open'});
   const tools = ['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current', 'scaffold_labels_ensure', 'scaffold_epic_draft_create', 'scaffold_handoff_specification'];
   const {createTool} = await loadToolModule('extensions/tools/handoff-specification.ts');
-  const h = await createHarness(createTool, {scenario: {agentDir: f.agentDir, gh, herdr, policy, sessionEntries: [profile()], tools, environment: {HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'w9', HERDR_PANE_ID: 'w9:pA', HERDR_SOCKET_PATH: '/synthetic/herdr.sock', DETERMINISTIC_SCAFFOLD_DIR: f.scaffoldDir}, waitMs: 300, pollMs: 10}});
+  const h = await createHarness(createTool, {scenario: {agentDir: f.agentDir, gh, kecOrbTool: tool, policy, sessionEntries: [profile()], tools, environment: {DETERMINISTIC_SCAFFOLD_DIR: f.scaffoldDir}, waitMs: 300, pollMs: 10}});
   t.after(h.dispose);
   Object.assign(h.runtime, {scaffoldDir: f.scaffoldDir});
   let packetPath = '';
-  herdr.onPaneRun = async (_pane, command) => {
-    assert.ok(command.includes(`PI_CODING_AGENT_DIR='${f.agentDir}'`), 'original auth directory must be propagated');
-    assert.ok(command.includes(`DETERMINISTIC_SCAFFOLD_DIR='${f.scaffoldDir}'`), 'shared 保存先 must be propagated');
-    packetPath = /--scaffold-handoff '([^']+)'/.exec(command)?.[1] ?? '';
+  // The spawned session: the shared storage dir is passed explicitly; the stage prompt arrives on stdin with the spawn.
+  tool.onSpawn = async (args, stdin) => {
+    assert.equal(envArg(args, 'DETERMINISTIC_SCAFFOLD_DIR'), f.scaffoldDir, 'shared 保存先 must be propagated');
+    packetPath = envArg(args, 'SCAFFOLD_HANDOFF') ?? '';
     assert.ok(packetPath.startsWith(f.scaffoldDir + '/'));
+    tool.spawnResults.push({fqn: `sovereign.test-mac.host.${argValue(args, '--name')}`});
     const input = {packetPath, agentDir: f.agentDir, scaffoldDir: f.scaffoldDir, cwd: '/synthetic/repo', sessionId: 'target-session', sessionEntries: [profile()], toolNames: tools, policy};
     assert.ok((await acceptStartupPacket(input)).ok);
     if (tamper !== 'none') {
@@ -262,16 +261,13 @@ test(`real handoff driver propagates auth/scaffoldDir and verifies receipts: ${t
       const ready = JSON.parse(await readFile(readyPath, 'utf8')) as Record<string, unknown>;
       await writeFile(readyPath, JSON.stringify({...ready, [tamper]: 'e'.repeat(64)}));
     }
-  };
-  herdr.onPrompt = async (_pane, prompt) => {
-    const input = {packetPath, agentDir: f.agentDir, scaffoldDir: f.scaffoldDir, sessionId: 'target-session', prompt};
-    assert.equal(await recordTurnStarted(input), true);
+    assert.equal(await recordTurnStarted({packetPath, agentDir: f.agentDir, scaffoldDir: f.scaffoldDir, sessionId: 'target-session', prompt: stdin ?? ''}), true);
   };
   const out = await h.invoke({repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: 1, expectedBodySha256: sha256Text(gh.issues.get(10)!.body), expectedStage: 'setup', nextStage: 'specification'});
   if (tamper !== 'none') {
     assert.notEqual(out.r.status, 'applied', 'a mismatched nonce/hash receipt must not commit the stage');
     assert.ok(packetPath.startsWith(f.scaffoldDir + '/'), 'must reach explicit-root receiver');
-    assert.equal(herdr.count('agentPrompt'), 0);
+    assert.equal(tool.count('spawn'), 1, 'spawned once; the mismatch stops the stage commit');
     assert.equal(gh.conditionalChanges.length, 0);
     return;
   }

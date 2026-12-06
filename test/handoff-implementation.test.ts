@@ -4,7 +4,7 @@ import {readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHarness, loadToolModule, type Scenario} from './helpers/harness.js';
 import {FakeDeterministicGh} from './helpers/fake-deterministic-gh.js';
-import {FakeHerdr} from './helpers/fake-herdr.js';
+import {addName, argValue, createFakeKecOrbTool, envArg, type FakeKecOrbTool} from './helpers/fake-kec-orb-tool.js';
 import {renderEpicBlock, renderFeatureBlock} from '../src/core/epic-render.js';
 import {parseIssueBody} from '../src/core/body-codec.js';
 import {sha256Text, taggedDigest} from '../src/core/digests.js';
@@ -21,7 +21,8 @@ const policy: OwnerPolicy = {version: 1, repos: {'example/demo': {authMode: 'fil
   {model: MODEL, thinking: 'medium', tier: 'basic', roles: ['coding-manager', 'coder', 'tester']},
 ]}}};
 const profile = {type: 'custom', customType: 'startup-profile-state', data: {version: 1, id: 'developer', label: 'developer', instructions: '開発用（架空）'}};
-const environment = {HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'w9', HERDR_PANE_ID: 'w9:pA', HERDR_SOCKET_PATH: '/synthetic/herdr.sock'};
+// The host (no KEC_ORB_BOX). The session is spawned with the stage prompt on stdin.
+const environment = {};
 const TOOLS = ['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current', 'scaffold_handoff_implementation'];
 const ISSUES = [11, 12];
 const KEY = (n: number) => `F00${n - 10}`;
@@ -59,36 +60,44 @@ const docOf = (gh: FakeDeterministicGh) => (parseIssueBody(gh.issues.get(10)!.bo
 const params = (gh: FakeDeterministicGh, extra: Record<string, unknown> = {}) => ({
   repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: docOf(gh).revision, expectedBodySha256: sha256Text(gh.issues.get(10)!.body), ...extra,
 });
-function receiver(herdr: FakeHerdr, agentDir: () => string) {
-  let packetPath = '';
-  herdr.onPaneRun = async (_pane, command) => {
-    packetPath = /--scaffold-handoff '([^']+)'/.exec(command)![1]!;
-    const r = await acceptStartupPacket({packetPath, agentDir: agentDir(), cwd: '/synthetic/repo', sessionId: 'impl-session', sessionEntries: [profile], toolNames: TOOLS, policy});
+/** The name the driver gives the new session (`impl-e10`, `-<hex4>` after a 73) as its sovereign FQN. */
+const fqnOf = (args: readonly string[]) => `sovereign.test-mac.host.${argValue(args, '--name')}`;
+const spawnCalls = (tool: FakeKecOrbTool) => tool.calls.filter(c => c.method === 'spawn') as {method: 'spawn'; args: string[]; stdin?: string}[];
+/** The receiving session, simulated with the real receiver code: listed as a name and accepted on spawn, turn started on the stdin prompt. */
+function receiver(tool: FakeKecOrbTool, agentDir: () => string) {
+  const rx = {packetPath: ''};
+  tool.onSpawn = async (args, stdin) => {
+    rx.packetPath = envArg(args, 'SCAFFOLD_HANDOFF')!;
+    const fqn = fqnOf(args);
+    tool.spawnResults.push({fqn});
+    addName(tool, {fqn, kind: 'sovereign', leaf: argValue(args, '--name')!});
+    const r = await acceptStartupPacket({packetPath: rx.packetPath, agentDir: agentDir(), cwd: '/synthetic/repo', sessionId: 'impl-session', sessionEntries: [profile], toolNames: TOOLS, policy});
     assert.ok(r.ok, JSON.stringify(r));
+    await recordTurnStarted({packetPath: rx.packetPath, agentDir: agentDir(), sessionId: 'impl-session', prompt: stdin ?? ''});
   };
-  herdr.onPrompt = async (_pane, text) => { await recordTurnStarted({packetPath, agentDir: agentDir(), sessionId: 'impl-session', prompt: text}); };
+  return rx;
 }
-async function harness(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, herdr = new FakeHerdr(), scenario: Scenario = {}) {
+async function harness(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, tool = createFakeKecOrbTool(), scenario: Scenario = {}) {
   const {createTool} = await loadToolModule('extensions/tools/handoff-implementation.ts');
   let agentDir = '';
-  receiver(herdr, () => agentDir);
-  const h = await createHarness(createTool, {scenario: {gh, herdr, policy, sessionEntries: [profile], environment, tools: TOOLS, availableModels: [MODEL], waitMs: 300, pollMs: 10,
+  receiver(tool, () => agentDir);
+  const h = await createHarness(createTool, {scenario: {gh, kecOrbTool: tool, policy, sessionEntries: [profile], environment, tools: TOOLS, availableModels: [MODEL], waitMs: 300, pollMs: 10,
     blobs: {[`${COMMIT}:docs/design.md`]: DESIGN}, defaultParams: scenario.defaultParams ?? params(gh), ...scenario}});
   agentDir = h.agentDir;
   t.after(h.dispose);
-  return {h, herdr};
+  return {h, tool};
 }
-const noLaunch = (herdr: FakeHerdr, gh: FakeDeterministicGh) => {
-  assert.equal(herdr.tabCreates, 0); assert.equal(herdr.count('paneRun'), 0); assert.equal(herdr.count('agentPrompt'), 0);
+const noLaunch = (tool: FakeKecOrbTool, gh: FakeDeterministicGh) => {
+  assert.equal(tool.count('spawn'), 0, 'no spawn');
   assert.equal(gh.conditionalChanges.length, 0, 'no Stage/body change');
 };
 async function blockedNoLaunch(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, code?: string, scenario: Scenario = {}) {
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), scenario);
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), scenario);
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
   if (code) assert.ok(out.r.problems.some(p => p.code === code), JSON.stringify(out.r.problems));
   assert.equal(out.confirmCalls, 0, 'nothing is asked for a handoff that cannot proceed');
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 }
 
 // ---- design gate ----------------------------------------------------------------------------------
@@ -114,17 +123,17 @@ test('Blocked, a duplicate Stage or a direct visible edit stop before anything',
   await blockedNoLaunch(t, world({epicLabels: ['Type: Scaffold', 'Scope: Epic', 'Stage: BasicDesign', 'Blocked']}), 'BLOCKED');
   await blockedNoLaunch(t, world({epicLabels: ['Type: Scaffold', 'Scope: Epic', 'Stage: BasicDesign', 'Stage: Implementation']}), 'DUPLICATE_MANAGED_LABEL');
   const gh = world(); gh.issues.get(10)!.body = gh.issues.get(10)!.body.replace('## 目的', '## 目的（手で編集）');
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {defaultParams: {repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: 9, expectedBodySha256: sha256Text(gh.issues.get(10)!.body)}});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {defaultParams: {repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: 9, expectedBodySha256: sha256Text(gh.issues.get(10)!.body)}});
   const out = await h.invoke();
-  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'DOC_PROJECTION_MISMATCH')); noLaunch(herdr, gh);
+  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'DOC_PROJECTION_MISMATCH')); noLaunch(tool, gh);
 });
 test('only basic-design → implementation; startApproved and stage overrides are rejected', async t => {
   await blockedNoLaunch(t, world({epic: epicDoc(d => { d.stage = 'specification'; }), epicLabels: ['Type: Scaffold', 'Scope: Epic', 'Stage: Specification']}), 'STAGE_MISMATCH');
   for (const extra of [{startApproved: true}, {nextStage: 'verification'}]) {
     const gh = world();
-    const {h, herdr} = await harness(t, gh);
+    const {h, tool} = await harness(t, gh);
     const out = await h.invoke(params(gh, extra));
-    assert.equal(out.inputSchemaValid, false); assert.equal(out.r.status, 'blocked'); noLaunch(herdr, gh);
+    assert.equal(out.inputSchemaValid, false); assert.equal(out.r.status, 'blocked'); noLaunch(tool, gh);
   }
 });
 
@@ -132,79 +141,78 @@ test('only basic-design → implementation; startApproved and stage overrides ar
 
 test('the parent TUI approves the start, then only the Epic moves to Stage: Implementation in a new session', async t => {
   const gh = world();
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   const out = await h.invoke();
   assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
   assert.equal(out.confirmCalls, 1);
   assert.equal((out.r.data as {phase: string}).phase, 'turn-started');
-  assert.equal(herdr.tabCreates, 1);
+  assert.equal(tool.count('spawn'), 1);
   assert.equal(docOf(gh).stage, 'implementation');
   assert.deepEqual(gh.issues.get(10)!.labels.sort(), ['Scope: Epic', 'Stage: Implementation', 'Type: Scaffold']);
   for (const n of ISSUES) assert.ok(gh.issues.get(n)!.labels.includes('Stage: BasicDesign'), 'Features are not moved');
-  assert.match(herdr.calls.filter(c => c.command === 'agentPrompt').map(c => (c.args as {text: string}).text).join(), /詳細設計・実装/);
+  assert.match(spawnCalls(tool)[0]!.stdin ?? '', /詳細設計・実装/);
   assert.ok(!('implemented' in (out.r.data as object)) && !('completed' in (out.r.data as object)), 'starting is not completing');
 });
 
 test('declining the start cancels with zero launches; headless cannot create the start approval', async t => {
   const gh = world();
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {confirm: false});
-  assert.equal((await h.invoke()).r.status, 'cancelled'); noLaunch(herdr, gh);
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {confirm: false});
+  assert.equal((await h.invoke()).r.status, 'cancelled'); noLaunch(tool, gh);
   const g2 = world();
-  const {h: headless, herdr: hh} = await harness(t, g2, new FakeHerdr(), {interactive: false});
+  const {h: headless, tool: tt} = await harness(t, g2, createFakeKecOrbTool(), {interactive: false});
   const out = await headless.invoke();
-  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_UI_REQUIRED')); noLaunch(hh, g2);
+  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_UI_REQUIRED')); noLaunch(tt, g2);
 });
 
 test('a specification approval or D record is never a start approval', async t => {
   const gh = world({epic: epicDoc(d => { d.decisions.push({id: 'D009', topic: '実装開始', decision: '実装開始を承認', reason: '親が承認', sourceRefs: []}); })});
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {interactive: false});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {interactive: false});
   const out = await h.invoke();
-  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_UI_REQUIRED')); noLaunch(herdr, gh);
+  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_UI_REQUIRED')); noLaunch(tool, gh);
 });
 
 test('a start approval bound to an older Feature/AC/Wave state is not reused', async t => {
   const gh = world();
-  const {h: parent} = await harness(t, gh, new FakeHerdr(), {tools: ['gh_capabilities']});
+  const {h: parent} = await harness(t, gh, createFakeKecOrbTool(), {tools: ['gh_capabilities']});
   const p = await parent.invoke();
   assert.equal(p.confirmCalls, 1); assert.ok(p.r.problems.some(x => x.code === 'REQUIRED_TOOL_MISSING'), JSON.stringify(p.r.problems));
   // A Feature's acceptance criterion changes after the approval.
   const epic = docOf(gh);
   gh.issues.get(11)!.body = renderFeatureBlock(feature(epic, 11, f => { f.criteria = [{...f.criteria[0]!, expectedResult: '変更後の期待'}]; }));
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, interactive: false});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, interactive: false});
   const out = await h.invoke();
-  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(x => x.code === 'APPROVAL_UI_REQUIRED'), JSON.stringify(out.r.problems)); noLaunch(herdr, gh);
+  assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(x => x.code === 'APPROVAL_UI_REQUIRED'), JSON.stringify(out.r.problems)); noLaunch(tool, gh);
 });
 
 test('an existing start approval of the same state is referenced headless', async t => {
   const gh = world();
-  const {h: parent} = await harness(t, gh, new FakeHerdr(), {tools: ['gh_capabilities']});
+  const {h: parent} = await harness(t, gh, createFakeKecOrbTool(), {tools: ['gh_capabilities']});
   await parent.invoke();
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, interactive: false});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, interactive: false});
   const out = await h.invoke();
   assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
-  assert.equal(out.confirmCalls, 0); assert.equal(herdr.tabCreates, 1);
+  assert.equal(out.confirmCalls, 0); assert.equal(tool.count('spawn'), 1);
 });
 
 test('the start approval is re-checked at the stage commit (approval gone while launching)', async t => {
   const gh = world();
-  const herdr = new FakeHerdr();
-  const {h} = await harness(t, gh, herdr);
-  const run = herdr.onPaneRun!;
-  herdr.onPaneRun = async (p, c) => { await run(p, c); await rm(join(h.agentDir, 'deterministic-scaffold', 'state', repoHash('example/demo'), epicDoc().workflowId, 'approvals'), {recursive: true, force: true}); };
+  const tool = createFakeKecOrbTool();
+  const {h} = await harness(t, gh, tool);
+  const base = tool.onSpawn!;
+  tool.onSpawn = async (a, s) => { await base(a, s); await rm(join(h.agentDir, 'deterministic-scaffold', 'state', repoHash('example/demo'), epicDoc().workflowId, 'approvals'), {recursive: true, force: true}); };
   const out = await h.invoke();
   assert.notEqual(out.r.status, 'applied');
   assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_MISSING'), JSON.stringify(out.r.problems));
   assert.equal(docOf(gh).stage, 'basic-design');
-  assert.equal(herdr.count('agentPrompt'), 0);
 });
 
 test('a Feature added after the approval stops the stage commit', async t => {
   const gh = world();
-  const herdr = new FakeHerdr();
-  const {h} = await harness(t, gh, herdr);
-  const run = herdr.onPaneRun!;
-  herdr.onPaneRun = async (p, c) => {
-    await run(p, c);
+  const tool = createFakeKecOrbTool();
+  const {h} = await harness(t, gh, tool);
+  const base = tool.onSpawn!;
+  tool.onSpawn = async (a, s) => {
+    await base(a, s);
     const epic = docOf(gh);
     gh.add({number: 13, title: 'F13', body: renderFeatureBlock({...feature(epic, 11), featureKey: 'F003', createOperationId: 'eeeeeeee-eeee-4eee-8eee-000000000013'}), labels: ['Type: Scaffold', 'Scope: Feature', 'Stage: BasicDesign', 'Wave: 1'], state: 'open'});
     gh.issues.get(10)!.subIssues!.push(13);
@@ -218,12 +226,12 @@ test('a Feature added after the approval stops the stage commit', async t => {
 test('a stale Epic body or revision is refused before the start approval is asked', async t => {
   for (const extra of [{expectedBodySha256: 'f'.repeat(64)}, {expectedRevision: 2}]) {
     const gh = world();
-    const {h, herdr} = await harness(t, gh);
+    const {h, tool} = await harness(t, gh);
     const out = await h.invoke(params(gh, extra));
     assert.equal(out.r.status, 'blocked');
     assert.ok(out.r.problems.some(p => p.code === ('expectedRevision' in extra ? 'STALE_REVISION' : 'STALE_BODY')), JSON.stringify(out.r.problems));
     assert.equal(out.confirmCalls, 0);
-    noLaunch(herdr, gh);
+    noLaunch(tool, gh);
   }
 });
 
@@ -235,12 +243,12 @@ for (const [label, change] of [
 ] as const) {
   test(`a start approval does not survive a change to a Feature's ${label}`, async t => {
     const gh = world({features: {11: feature(epicDoc(), 11, f => { f.outOfScope = ['PDF出力']; })}});
-    const {h: parent} = await harness(t, gh, new FakeHerdr(), {tools: ['gh_capabilities']});
+    const {h: parent} = await harness(t, gh, createFakeKecOrbTool(), {tools: ['gh_capabilities']});
     assert.equal((await parent.invoke()).confirmCalls, 1);
     gh.issues.get(11)!.body = renderFeatureBlock(feature(docOf(gh), 11, f => { f.outOfScope = ['PDF出力']; change(f); }));
-    const {h, herdr} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, interactive: false});
+    const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, interactive: false});
     const out = await h.invoke();
-    assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(x => x.code === 'APPROVAL_UI_REQUIRED'), JSON.stringify(out.r.problems)); noLaunch(herdr, gh);
+    assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(x => x.code === 'APPROVAL_UI_REQUIRED'), JSON.stringify(out.r.problems)); noLaunch(tool, gh);
   });
 }
 
@@ -259,39 +267,38 @@ test('one call reads the Feature set a bounded number of times', async t => {
 test('a missing write capability the handoff needs later stops before the start approval is asked', async t => {
   for (const op of ['gh_issue_edit_if_current', 'gh_issue_labels_if_current']) {
     const gh = world(); gh.operations = gh.operations.filter(o => o !== op);
-    const {h, herdr} = await harness(t, gh);
+    const {h, tool} = await harness(t, gh);
     const out = await h.invoke();
     assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'CAPABILITY_MISSING'), op);
-    assert.equal(out.confirmCalls, 0, op); noLaunch(herdr, gh);
+    assert.equal(out.confirmCalls, 0, op); noLaunch(tool, gh);
   }
 });
 
 test('time spent on the preconditions does not use up the handoff step budget', async t => {
   let clock = 0, slowed = false;
-  const gh = world(), herdr = new FakeHerdr();
+  const gh = world(), tool = createFakeKecOrbTool();
   gh.onCall = () => { if (!slowed) { slowed = true; clock += 70_000; } }; // slow readiness: runs past budgetMs before any step starts
-  const {h} = await harness(t, gh, herdr, {budgetMs: 60_000, now: () => clock});
+  const {h} = await harness(t, gh, tool, {budgetMs: 60_000, now: () => clock});
   const out = await h.invoke();
   assert.ok(slowed);
   assert.ok(!out.r.problems.some(p => p.code === 'CALL_BUDGET_EXHAUSTED'), JSON.stringify(out.r));
   assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
-  assert.equal(herdr.tabCreates, 1);
+  assert.equal(tool.count('spawn'), 1);
 });
 
 test('a step that runs past the handoff budget still pauses and resumes with the same operationId', async t => {
   let clock = 0;
-  const gh = world(), herdr = new FakeHerdr();
-  const create = herdr.tabCreate.bind(herdr);
-  herdr.tabCreate = async o => { clock += 70_000; return create(o); };
-  const {h} = await harness(t, gh, herdr, {budgetMs: 60_000, now: () => clock});
+  const gh = world(), tool = createFakeKecOrbTool();
+  const base = tool.onSpawn!;
+  tool.onSpawn = async (a, s) => { clock += 70_000; await base(a, s); };
+  const {h} = await harness(t, gh, tool, {budgetMs: 60_000, now: () => clock});
   const first = await h.invoke();
   assert.equal(first.r.status, 'partial');
   assert.ok(first.r.problems.some(p => p.code === 'CALL_BUDGET_EXHAUSTED'));
-  assert.equal(herdr.count('paneRun'), 0);
-  clock = 0; herdr.tabCreate = create;
+  clock = 0;
   const resumed = await h.invoke();
   assert.equal(resumed.r.status, 'applied', JSON.stringify(resumed.r.problems));
-  assert.equal(herdr.tabCreates, 1);
+  assert.equal(tool.count('spawn'), 1, 'the spawn is not repeated');
 });
 
 const approvalFiles = async (agentDir: string) => ((await readdir(join(agentDir, 'deterministic-scaffold'), {recursive: true})) as string[]).filter(f => /approvals[\\/].+\.json$/.test(f)).map(f => join(agentDir, 'deterministic-scaffold', f));
@@ -299,17 +306,17 @@ const otherProfile = {type: 'custom', customType: 'startup-profile-state', data:
 
 test('an approval of the same content recorded under another profile is asked again; Yes overwrites it, No keeps it', async t => {
   const gh = world();
-  const {h: parent} = await harness(t, gh, new FakeHerdr(), {tools: ['gh_capabilities']});
+  const {h: parent} = await harness(t, gh, createFakeKecOrbTool(), {tools: ['gh_capabilities']});
   assert.equal((await parent.invoke()).confirmCalls, 1);
   const [file] = await approvalFiles(parent.agentDir); assert.ok(file);
   const before = await readFile(file, 'utf8');
   // No: nothing changes.
-  const {h: no, herdr: hn} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, sessionEntries: [otherProfile], confirm: false});
+  const {h: no, tool: tn} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, sessionEntries: [otherProfile], confirm: false});
   const declined = await no.invoke();
   assert.equal(declined.r.status, 'cancelled'); assert.ok(declined.r.problems.some(p => p.code === 'DECLINED'), JSON.stringify(declined.r.problems));
-  assert.equal(declined.confirmCalls, 1); assert.equal(await readFile(file, 'utf8'), before); noLaunch(hn, gh);
+  assert.equal(declined.confirmCalls, 1); assert.equal(await readFile(file, 'utf8'), before); noLaunch(tn, gh);
   // Yes: re-recorded under the new profile, and the handoff proceeds.
-  const {h: yes} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, sessionEntries: [otherProfile], tools: ['gh_capabilities']});
+  const {h: yes} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, sessionEntries: [otherProfile], tools: ['gh_capabilities']});
   const out = await yes.invoke();
   // The approval step passed; the launch then stops only because the fixture lacks the stage tools.
   assert.ok(out.r.problems.some(p => p.code === 'REQUIRED_TOOL_MISSING'), JSON.stringify(out.r.problems)); assert.equal(out.confirmCalls, 1);
@@ -318,36 +325,50 @@ test('an approval of the same content recorded under another profile is asked ag
 
 test('a corrupt approval record stays blocked without asking', async t => {
   const gh = world();
-  const {h: parent} = await harness(t, gh, new FakeHerdr(), {tools: ['gh_capabilities']});
+  const {h: parent} = await harness(t, gh, createFakeKecOrbTool(), {tools: ['gh_capabilities']});
   await parent.invoke();
   const [file] = await approvalFiles(parent.agentDir); assert.ok(file);
   await writeFile(file, '{not json');
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {agentDir: parent.agentDir, sessionEntries: [otherProfile]});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {agentDir: parent.agentDir, sessionEntries: [otherProfile]});
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked'); assert.ok(out.r.problems.some(p => p.code === 'INVALID_JSON'), JSON.stringify(out.r.problems));
-  assert.equal(out.confirmCalls, 0); noLaunch(herdr, gh);
+  assert.equal(out.confirmCalls, 0); noLaunch(tool, gh);
 });
 
 test('with agentApprovals implementation-start the parent records the start itself (no dialog, headless ok)', async t => {
   const aiPolicy: OwnerPolicy = {version: 1, repos: {'example/demo': {...policy.repos['example/demo']!, agentApprovals: ['implementation-start']}}};
   for (const interactive of [true, false]) {
     const gh = world();
-    const {h, herdr} = await harness(t, gh, new FakeHerdr(), {interactive, policy: aiPolicy});
+    const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {interactive, policy: aiPolicy});
     const out = await h.invoke();
     assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
     assert.equal(out.confirmCalls, 0);
     const note = (out.r.data as {agentApproval?: {kind: string; basis?: string}}).agentApproval;
     assert.deepEqual([note?.kind, note?.basis], ['implementation-start', 'policy']);
-    assert.equal(herdr.tabCreates, 1);
+    assert.equal(tool.count('spawn'), 1);
   }
 });
 
 test('agentApprovals for another kind does not approve the start', async t => {
   const aiPolicy: OwnerPolicy = {version: 1, repos: {'example/demo': {...policy.repos['example/demo']!, agentApprovals: ['specification', 'epic-completion']}}};
   const gh = world();
-  const {h, herdr} = await harness(t, gh, new FakeHerdr(), {interactive: false, policy: aiPolicy});
+  const {h, tool} = await harness(t, gh, createFakeKecOrbTool(), {interactive: false, policy: aiPolicy});
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked');
   assert.ok(out.r.problems.some(p => p.code === 'APPROVAL_UI_REQUIRED'));
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
+});
+
+test('the start spawns with the implementation name and the Profile, on the host (AC501-c)', async t => {
+  const gh = world();
+  const {h, tool} = await harness(t, gh);
+  const out = await h.invoke();
+  assert.equal(out.r.status, 'applied', JSON.stringify(out.r.problems));
+  const call = spawnCalls(tool)[0]!;
+  assert.deepEqual(call.args.slice(0, 13), ['--agent', 'pi', '--in', 'host', '--cwd', '/synthetic/repo', '--name', 'impl-e10', '--sibling', '--prompt', 'inline', '--stdin', '--env']);
+  assert.equal(argValue(call.args, '--profile'), 'developer');
+  assert.equal(argValue(call.args, '--name'), 'impl-e10');
+  assert.equal((out.r.data as Record<string, unknown>).fqn, fqnOf(call.args));
+  assert.equal('tabId' in (out.r.data as object), false);
+  void h;
 });
