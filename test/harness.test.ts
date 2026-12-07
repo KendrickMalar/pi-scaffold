@@ -24,7 +24,7 @@ test('the real tool definition runs end to end with valid input', async t => {
   assert.equal(out.isError, false);
   assert.equal(out.outputSchemaValid, true);
   assert.equal(out.ghWrites, 1);
-  assert.equal(out.herdrCalls, 0);
+  assert.equal(out.kecOrbToolCalls, 0);
   const again = await h.invoke();
   assert.equal(again.r.status, 'noop');
   assert.equal(again.ghWrites, 0);
@@ -37,7 +37,7 @@ test('approved/force/command keys are rejected by schema and service with zero s
     assert.equal(out.inputSchemaValid, false);
     assert.equal(out.r.status, 'blocked');
     assert.ok(out.r.problems.some(p => p.path === key));
-    assert.equal(out.ghWrites, 0); assert.equal(out.herdrCalls, 0);
+    assert.equal(out.ghWrites, 0); assert.equal(out.kecOrbToolCalls, 0);
     assert.equal(out.isError, true);
     assert.equal(out.outputSchemaValid, true);
   }

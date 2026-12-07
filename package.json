@@ -1,6 +1,6 @@
 {
   "name": "deterministic-scaffold",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "description": "Pi-native Scaffold workflow tools built on deterministic-gh",
   "type": "module",
@@ -21,12 +21,10 @@
     ]
   },
   "bin": {
-    "scaffold-watchdog": "bin/scaffold-watchdog",
-    "scaffold-orchestrator-wait": "bin/scaffold-orchestrator-wait"
+    "scaffold-watchdog": "bin/scaffold-watchdog"
   },
   "files": [
     "bin/scaffold-watchdog",
-    "bin/scaffold-orchestrator-wait",
     "extensions/**/*.ts",
     "dist/src",
     "resources",
@@ -38,8 +36,7 @@
     "build": "node -e \"process.getBuiltinModule('node:fs').rmSync('dist/src', {recursive: true, force: true})\" && tsc -p tsconfig.core.json",
     "build:test": "tsc -p tsconfig.test.json",
     "typecheck": "npm run build && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.extension.json",
-    "test": "npm run build && npm run build:test && node --test --test-timeout=60000 dist/test/*.test.js",
-    "test:native": "python3 scripts/test-native-pi.py"
+    "test": "npm run build && npm run build:test && node --test --test-timeout=60000 dist/test/*.test.js"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

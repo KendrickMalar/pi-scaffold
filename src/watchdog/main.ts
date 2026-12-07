@@ -5,7 +5,9 @@ import {existsSync, readdirSync} from 'node:fs';
 import {statfs} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
-import {createGhEpicReader, createHerdrFleet} from './herdr-fleet.js';
+import {createGhEpicReader} from './epic.js';
+import {createToolFleet} from './fleet.js';
+import {createKecOrbToolClient} from '../handoff/kec-orb-tool-client.js';
 import {readSessionTail} from '../watch/session-tail.js';
 import {runOnce, type WatchdogDeps} from './run.js';
 import {readChildRuns} from './children.js';
@@ -64,17 +66,17 @@ export function depsFromEnv(env: NodeJS.ProcessEnv, argv: string[]): WatchdogDep
   const runs = childRunsDir(env);
   return {
     roots: resolveRoots(env, home),
-    fleet: createHerdrFleet({bin: env.SCAFFOLD_WATCHDOG_HERDR ?? 'herdr'}),
+    fleet: createToolFleet(createKecOrbToolClient({...(env.SCAFFOLD_WATCHDOG_KEC_ORB_TOOL ? {bin: env.SCAFFOLD_WATCHDOG_KEC_ORB_TOOL} : {}), env})),
     epic: createGhEpicReader({bin: env.SCAFFOLD_WATCHDOG_GH ?? 'gh'}),
     readTail: readSessionTail,
     statePath: env.SCAFFOLD_WATCHDOG_STATE ?? join(home, '.local', 'state', 'scaffold-watchdog', 'state.json'),
     logPath: env.SCAFFOLD_WATCHDOG_LOG ?? join(home, '.local', 'state', 'scaffold-watchdog.log'),
     now: Date.now,
+    env,
     dryRun: argv.includes('--dry-run'),
     ...(reconcile ? {reconcile: () => runCommand(reconcile)} : {}),
     ...(runs ? {childRuns: () => readChildRuns(runs)} : {}),
     diskFree: async () => { const s = await statfs(home); return s.bavail * s.bsize; },
-    plan: {...(env.SCAFFOLD_WATCHDOG_CLAUDE_COMMAND ? {claudeCommand: env.SCAFFOLD_WATCHDOG_CLAUDE_COMMAND} : {})},
   };
 }
 

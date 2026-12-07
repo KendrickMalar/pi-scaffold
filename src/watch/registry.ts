@@ -9,17 +9,17 @@ import {resolveScaffoldDir} from '../core/scaffold-dir.js';
 import {INITIAL_PROGRESS, type WatchEntry, type WatchProgress} from './decide.js';
 
 export interface WatchRecord { entry: WatchEntry; progress: WatchProgress }
-export const sameWatch = (a: WatchEntry, b: WatchEntry) => a.paneId === b.paneId && a.targetSessionId === b.targetSessionId;
+export const sameWatch = (a: WatchEntry, b: WatchEntry) => a.fqn === b.fqn && a.targetSessionId === b.targetSessionId;
 
 type Rec = Record<string, unknown>;
 const isRec = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v);
-const STRING_FIELDS = ['ownerSessionId', 'paneId', 'tabId', 'workspaceId', 'targetSessionId', 'cwd', 'repo', 'targetStage', 'addedAt'] as const;
+const STRING_FIELDS = ['ownerSessionId', 'fqn', 'targetSessionId', 'cwd', 'repo', 'targetStage', 'addedAt'] as const;
 const OPTIONAL_NUMBER_FIELDS = ['pendingRetryAt', 'pendingErrorAt', 'exhaustedErrorAt', 'endedAt'] as const;
 const optional = (v: unknown, ok: (x: unknown) => boolean) => v === undefined || ok(v);
 function isRecord(v: unknown): v is WatchRecord {
   if (!isRec(v) || !isRec(v.entry) || !isRec(v.progress)) return false;
   const e = v.entry, p = v.progress;
-  return STRING_FIELDS.every(k => typeof e[k] === 'string') && Number.isInteger(e.epicIssue)
+  return STRING_FIELDS.every(k => typeof e[k] === 'string') && Number.isInteger(e.epicIssue) && optional(e.ownerFqn, x => typeof x === 'string')
     && typeof p.retryCount === 'number' && typeof p.herdrFailures === 'number'
     && OPTIONAL_NUMBER_FIELDS.every(k => optional(p[k], x => typeof x === 'number' && Number.isFinite(x)))
     && optional(p.lastNoticeKey, x => typeof x === 'string');

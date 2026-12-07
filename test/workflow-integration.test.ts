@@ -6,11 +6,12 @@ import {dirname, join, relative, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createHarness, loadToolModule} from './helpers/harness.js';
 import {FakeDeterministicGh} from './helpers/fake-deterministic-gh.js';
-import {FakeHerdr} from './helpers/fake-herdr.js';
+import {createFakeKecOrbTool} from './helpers/fake-kec-orb-tool.js';
 import {OPERATION_ID, SHA_A} from './helpers/docs.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const environment = {HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'w9', HERDR_PANE_ID: 'w9:pA', HERDR_SOCKET_PATH: '/synthetic/herdr.sock'};
+// The host (no KEC_ORB_BOX): a call that cannot proceed must not spawn anything.
+const environment = {};
 const COMMIT = 'c'.repeat(40);
 const mutation = {repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: 1, expectedBodySha256: SHA_A};
 const binding = {model: 'example-provider/m-1', thinking: 'medium', reason: '架空'};
@@ -99,28 +100,28 @@ for (const name of Object.keys(INPUTS)) {
 
   test(`${name}: a missing deterministic-gh capability blocks with zero writes and zero tabs`, async t => {
     const gh = new FakeDeterministicGh(); gh.operations = [];
-    const herdr = new FakeHerdr();
+    const tool = createFakeKecOrbTool();
     const {createTool} = await loadToolModule(module);
     // scaffold_stage_check checks its own read tools first, so give it them to reach the capability check.
     const tools = name === 'scaffold_stage_check' ? ['gh_capabilities', 'gh_issue_get'] : undefined;
-    const h = await createHarness(createTool, {scenario: {gh, herdr, environment, ...(tools ? {tools} : {})}});
+    const h = await createHarness(createTool, {scenario: {gh, kecOrbTool: tool, environment, ...(tools ? {tools} : {})}});
     t.after(h.dispose);
     const out = await h.invoke(INPUTS[name]);
     assert.equal(out.inputSchemaValid, true, out.inputSchemaErrors.join('; '));
     assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
     assert.ok(out.r.problems.some(p => p.code === 'CAPABILITY_MISSING'), JSON.stringify(out.r.problems));
-    assert.equal(gh.writes, 0); assert.equal(herdr.tabCreates, 0); assert.equal(out.isError, true);
+    assert.equal(gh.writes, 0); assert.equal(tool.count('spawn'), 0); assert.equal(out.isError, true);
   });
 
   test(`${name}: a call cancelled before it starts is "cancelled" with zero writes and zero tabs`, async t => {
-    const gh = new FakeDeterministicGh(); const herdr = new FakeHerdr();
+    const gh = new FakeDeterministicGh(); const tool = createFakeKecOrbTool();
     const {createTool} = await loadToolModule(module);
-    const h = await createHarness(createTool, {scenario: {gh, herdr, environment}});
+    const h = await createHarness(createTool, {scenario: {gh, kecOrbTool: tool, environment}});
     t.after(h.dispose);
     const controller = new AbortController(); controller.abort();
     const out = await h.invoke(INPUTS[name], controller.signal);
     assert.equal(out.r.status, 'cancelled', JSON.stringify(out.r));
-    assert.equal(gh.writes, 0); assert.equal(herdr.tabCreates, 0); assert.equal(out.isError, true);
+    assert.equal(gh.writes, 0); assert.equal(tool.count('spawn'), 0); assert.equal(out.isError, true);
   });
 
   test(`${name}: approval-like flags in the input are rejected`, async t => {

@@ -1,12 +1,17 @@
-// One scaffold-watchdog tick: discover targets → read every Herdr session → plan → act → save. Everything it does
-// is appended to the log as JSON Lines; nothing is notified. Run by launchd every minute with --once.
+// One scaffold-watchdog tick: discover targets → read their lifecycle states (one kec-orb-tool read per tick) → plan →
+// act → save. Everything it does is appended to the log as JSON Lines; nothing is notified except a keyed notice for a
+// box stage that is gone. Run by launchd every minute with --once.
 import {appendFile, mkdir, readFile, rename, rmdir, stat, writeFile} from 'node:fs/promises';
-import {dirname} from 'node:path';
-import {discoverTargets, type StateRoot} from './discover.js';
-import {findSuccessor, matchPane, sessionMatches, type Fleet, type PaneSnapshot} from './herdr-fleet.js';
-import {planTarget, type PlanOptions} from './plan.js';
-import {initialTargetState, type ChildRun, type EpicObservation, type PaneObservation, type Target, type TargetState, type WatchdogAction} from './types.js';
+import {dirname, join} from 'node:path';
+import {accountOfAgentDir} from '../core/browser-account.js';
+import {stageLabelName} from '../core/label-policy.js';
+import type {StateEntry, StateResult} from '../handoff/kec-orb-tool-client.js';
+import {findSessionFile} from '../watch/session-file.js';
 import type {TailResult} from '../watch/session-tail.js';
+import {discoverTargets, type StateRoot} from './discover.js';
+import type {Fleet} from './fleet.js';
+import {planTarget} from './plan.js';
+import {initialTargetState, type ChildRun, type EpicObservation, type PaneObservation, type Target, type TargetState, type WatchdogAction} from './types.js';
 
 export interface WatchdogDeps {
   roots: StateRoot[];
@@ -16,16 +21,17 @@ export interface WatchdogDeps {
   statePath: string;
   logPath: string;
   now(): number;
+  /** The environment the nudge's account is read from (SCAFFOLD_WATCHDOG_ACCOUNT). */
+  env: NodeJS.ProcessEnv;
   /**
-   * Decides and logs only: nothing is typed. The live state file is read but never written; the dry run keeps its
-   * own memory beside it (`<statePath>.dry-run`), so it can share a machine with the running watchdog.
+   * Decides and logs only: nothing is sent, spawned or notified. The live state file is read but never written; the
+   * dry run keeps its own memory beside it (`<statePath>.dry-run`), so it can share a machine with the running watchdog.
    */
   dryRun?: boolean;
   /** Runs pi-subagents' stale-run reconcile; returns its stdout. */
   reconcile?(): Promise<string>;
   /** Free bytes on the home volume. */
   diskFree?(): Promise<number | undefined>;
-  plan?: PlanOptions;
   /** Every pi-subagents async run; read at most once a tick. */
   childRuns?(): Promise<ChildRun[]>;
 }
@@ -92,102 +98,108 @@ async function tick(deps: WatchdogDeps, log: Log): Promise<void> {
 
   const own = statePathOf(deps);
   const saved = deps.dryRun && !await exists(own) ? await loadState(deps.statePath) : await loadState(own);
-  const targets = await discoverTargets(deps.roots, now);
+  const targets = await discoverTargets(deps.roots, now, deps.fleet);
   // A `retired` without a reason came from the old rule and is judged again.
   const active = targets.filter(t => !(saved[t.key]?.retired && saved[t.key]?.retiredReason));
   const next: Record<string, TargetState> = {};
   for (const t of targets) if (saved[t.key]) next[t.key] = saved[t.key]!;
 
-  const panes: PaneSnapshot[] = [];
-  const readable = new Set<string>();
-  /** A successor is looked for only when every Herdr session was read: an unread one may still hold the original. */
-  let sawAll = false;
-  if (active.length) {
-    let sockets: string[] = [];
-    try { sockets = await deps.fleet.sockets(); sawAll = true; } catch (e) { log('herdr-error', {error: (e as Error).message}); }
-    for (const socket of sockets) {
-      try { panes.push(...await deps.fleet.panes(socket)); readable.add(socket); }
-      catch (e) { sawAll = false; log('herdr-error', {socket, error: (e as Error).message}); }
-    }
-  }
-  /** Conversations some target or its sender already stands for; never taken over as another target's successor. */
-  const claimed = new Set<string>(targets.flatMap(t => t.ownerSessionId ? [t.sessionId, t.ownerSessionId] : [t.sessionId]));
-  for (const t of targets) { const id = next[t.key]?.rebound?.sessionId; if (id) claimed.add(id); }
+  if (active.length) await watch(deps, log, active, next, now);
+  await saveState(own, next);
+}
+
+/** What one tick's state read says about one fqn: an entry, gone (missing, or reported gone), or not read at all. */
+type Read = {kind: 'entry'; entry: StateEntry} | {kind: 'gone'} | {kind: 'unread'};
+
+async function watch(deps: WatchdogDeps, log: Log, active: Target[], next: Record<string, TargetState>, now: number): Promise<void> {
+  // One read covers every stage; the owner of a handoff is read in the same call, to know whether it is alive.
+  const fqns = [...new Set(active.flatMap(t => t.ownerFqn ? [t.fqn, t.ownerFqn] : [t.fqn]))];
+  let read: StateResult;
+  try { read = await deps.fleet.state(fqns); }
+  catch (e) { log('state-error', {error: (e as Error).message}); return; }
+  if (read.errors.length) log('state-errors', {errors: read.errors});
+  const entries = new Map<string, StateEntry>(read.entries.map(e => [e.fqn, e]));
+  const missing = new Set(read.missing);
+  const readOf = (fqn: string): Read => {
+    const e = entries.get(fqn);
+    if (e && e.state !== 'gone') return {kind: 'entry', entry: e};
+    if (e || missing.has(fqn)) return {kind: 'gone'};
+    return {kind: 'unread'};
+  };
 
   let childRuns: Promise<ChildRun[]> | undefined;
   const children = (): Promise<ChildRun[]> => childRuns ??= (deps.childRuns?.() ?? Promise.resolve([])).catch((e: Error) => { log('subagents-read-error', {error: e.message}); return []; });
   const epics = new Map<string, Promise<EpicObservation>>();
+  /** A session known only by its name has no repo, so its Epic is not read: its own stage is taken as the label. */
+  const epicOf = (t: Target): Promise<EpicObservation> => {
+    if (t.repo === undefined) return Promise.resolve({closed: false, stageLabel: stageLabelName(t.targetStage)});
+    const key = `${t.repo}#${t.epicIssue}`;
+    if (!epics.has(key)) epics.set(key, deps.epic(t.repo, t.epicIssue));
+    return epics.get(key)!;
+  };
+
   for (const target of active) {
-    let state = next[target.key] ?? initialTargetState();
-    const epicKey = `${target.repo}#${target.epicIssue}`;
-    if (!epics.has(epicKey)) epics.set(epicKey, deps.epic(target.repo, target.epicIssue));
-    const epic = await epics.get(epicKey)!;
-    // The stage is tracked under the conversation it was last rebound to; `key` stays the handoff's.
-    let tracked: Target = state.rebound ? {...target, sessionId: state.rebound.sessionId} : target;
-    const found = sawAll && !matchPane(tracked, panes) ? findSuccessor(tracked, panes, claimed) : {kind: 'none' as const};
-    if (found.kind === 'one') {
-      log('rebound', {...whoOf(target), from: tracked.sessionId, to: found.sessionId, paneId: found.pane.paneId, socket: found.pane.socket});
-      state = {...state, rebound: {sessionId: found.sessionId, at: now}};
-      delete state.loggedKey;
-      claimed.add(found.sessionId);
-      tracked = {...target, sessionId: found.sessionId};
-    }
-    let pane = await observePane(deps, tracked, state, panes, readable, children);
-    // An undecided successor only replaces "gone"; a pane back at its shell is still relaunched.
-    if (pane.kind === 'missing' || pane.kind === 'replaced') {
-      if (found.kind === 'ambiguous') pane = {kind: 'ambiguous', paneIds: found.panes.map(p => `${p.socket}#${p.paneId}`)};
-      else if (found.kind === 'outside-tab') pane = {kind: 'outside-tab', candidates: found.candidates.map(c => `${c.sessionId} ${c.pane.socket}#${c.pane.paneId}`)};
-    }
-    const ownerAlive = !!target.ownerSessionId && panes.some(p => p.agent === 'pi' && sessionMatches('pi', p.sessionValue, target.ownerSessionId!));
-    const r = planTarget(tracked, {epic, pane, ownerAlive}, state, now, deps.plan);
-    next[target.key] = r.next;
-    for (const action of r.actions) await act(deps, tracked, action, log);
+    const state = next[target.key] ?? initialTargetState();
+    const r = readOf(target.fqn);
+    if (r.kind === 'unread') { log('state-unread', whoOf(target)); continue; }
+    const pane = await observe(deps, target, r.kind === 'entry' ? r.entry : undefined, children);
+    const ownerAlive = target.ownerFqn !== undefined && readOf(target.ownerFqn).kind === 'entry';
+    const planned = planTarget(target, {epic: await epicOf(target), pane, ownerAlive}, state, now);
+    next[target.key] = planned.next;
+    for (const action of planned.actions) await act(deps, target, action, log);
   }
-  await saveState(own, next);
 }
 
-async function observePane(deps: WatchdogDeps, target: Target, state: TargetState, panes: PaneSnapshot[], readable: Set<string>, children: () => Promise<ChildRun[]>): Promise<PaneObservation> {
-  const hit = matchPane(target, panes);
-  if (hit) {
-    const idle = hit.status === 'idle' || hit.status === 'done';
-    const session = idle && target.agent === 'pi' ? hit.sessionValue : undefined;
-    const tail = session ? await deps.readTail(session) : undefined;
-    // Claude's children are Agent-tool children, not pi-subagents runs: only Pi parents are matched.
-    const own = session ? (await children()).filter(c => c.sessionId === session) : undefined;
-    return {kind: 'agent', socket: hit.socket, paneId: hit.paneId, status: hit.status ?? 'unknown', revision: hit.revision, ...(target.agent === 'pi' && hit.sessionValue ? {sessionPath: hit.sessionValue} : {}), ...(tail ? {tail} : {}), ...(own ? {children: own} : {})};
-  }
-  const seen = state.lastSeen;
-  if (!seen || !readable.has(seen.socket)) return {kind: 'missing'};
-  const there = panes.find(p => p.socket === seen.socket && p.paneId === seen.paneId);
-  if (!there) return {kind: 'missing'};
-  if (there.agent) return {kind: 'replaced', socket: seen.socket, paneId: seen.paneId};
-  try { return (await deps.fleet.port(seen.socket).processInfo(seen.paneId)).shellReady ? {kind: 'shell', socket: seen.socket, paneId: seen.paneId} : {kind: 'missing'}; }
-  catch { return {kind: 'missing'}; }
+/** The pane as this tick sees it. Pi's transcript is read only for an idle or done session that has one. */
+async function observe(deps: WatchdogDeps, target: Target, entry: StateEntry | undefined, children: () => Promise<ChildRun[]>): Promise<PaneObservation> {
+  if (!entry) return {kind: 'gone', place: placeOf(target.fqn)};
+  const idle = entry.state === 'idle' || entry.state === 'done';
+  const sessionPath = idle && target.agentDir !== undefined ? await findSessionFile(join(target.agentDir, 'sessions'), target.sessionId) : undefined;
+  const tail = sessionPath ? await deps.readTail(sessionPath) : undefined;
+  // Claude's children are Agent-tool children, not pi-subagents runs: only a Pi conversation has a file to match.
+  const own = sessionPath ? (await children()).filter(c => c.sessionId === sessionPath) : undefined;
+  return {kind: 'agent', status: entry.state, revision: entry.seq, ...(sessionPath ? {sessionPath} : {}), ...(tail ? {tail} : {}), ...(own ? {children: own} : {})};
 }
 
-/** The pane as it is right now, for the re-check before typing. */
-async function current(deps: WatchdogDeps, socket: string, paneId: string): Promise<PaneSnapshot | undefined> {
-  try { return (await deps.fleet.panes(socket)).find(p => p.paneId === paneId); } catch { return undefined; }
-}
-
-const whoOf = (target: Target) => ({target: target.key, agent: target.agent, repo: target.repo, epic: target.epicIssue, stage: target.targetStage});
+const placeOf = (fqn: string): 'host' | 'box' => (fqn.split('.')[2] === 'host' ? 'host' : 'box');
+const whoOf = (target: Target) => ({target: target.key, fqn: target.fqn, agent: target.agent, repo: target.repo, epic: target.epicIssue, stage: target.targetStage});
+/** The account a nudge goes as and a relaunch runs in: SCAFFOLD_WATCHDOG_ACCOUNT, else the agent directory's, else kuno. */
+const accountOf = (target: Target, env: NodeJS.ProcessEnv): string => env.SCAFFOLD_WATCHDOG_ACCOUNT || accountOfAgentDir(target.agentDir) || 'kuno';
 
 async function act(deps: WatchdogDeps, target: Target, action: WatchdogAction, log: Log): Promise<void> {
-  const who = {...whoOf(target), ...(target.sessionId !== target.key ? {session: target.sessionId} : {})};
+  const who = whoOf(target);
   if (action.type === 'log') { log(action.event, {...who, ...(action.detail !== undefined ? {detail: action.detail} : {})}); return; }
-  if (deps.dryRun) { log('dry-run', {...who, action: action.type, paneId: action.paneId, socket: action.socket}); return; }
-  if (action.type === 'prompt') {
-    const now = await current(deps, action.socket, action.paneId);
-    if (!now || now.revision !== action.revision || (now.status !== 'idle' && now.status !== 'done') || !sessionMatches(now.agent, now.sessionValue, target.sessionId)) {
-      log('prompt-skipped', {...who, paneId: action.paneId, reason: 'pane changed before sending'});
+  if (deps.dryRun) { log('dry-run', {...who, action: action.type}); return; }
+
+  if (action.type === 'nudge') {
+    // Re-read just before sending: the nudge goes only if the session still shows the revision it was seen at.
+    const now = await readEntry(deps, action.fqn);
+    if (!now || now.seq !== action.revision || (now.state !== 'idle' && now.state !== 'done')) {
+      log('prompt-skipped', {...who, reason: 'pane changed before sending'});
       return;
     }
-    try { await deps.fleet.port(action.socket).agentPrompt(action.paneId, action.text); log('prompted', {...who, paneId: action.paneId, socket: action.socket, reason: action.reason}); }
-    catch (e) { log('prompt-error', {...who, paneId: action.paneId, error: (e as Error).message}); }
+    try { await deps.fleet.msgSend({to: action.fqn, text: action.text, as: `human.${accountOf(target, deps.env)}`}); log('prompted', who); }
+    catch (e) { log('prompt-error', {...who, error: (e as Error).message}); }
     return;
   }
-  const now = await current(deps, action.socket, action.paneId);
-  if (!now || now.agent) { log('relaunch-skipped', {...who, paneId: action.paneId, reason: 'pane changed before relaunch'}); return; }
-  try { await deps.fleet.port(action.socket).paneRun(action.paneId, action.command); log('relaunched', {...who, paneId: action.paneId, socket: action.socket, command: action.command}); }
-  catch (e) { log('relaunch-error', {...who, paneId: action.paneId, error: (e as Error).message}); }
+
+  if (action.type === 'relaunch') {
+    const current = await deps.fleet.state([action.fqn]).catch(() => undefined);
+    if (!current) { log('relaunch-skipped', {...who, reason: 'state unreadable before relaunch'}); return; }
+    if (current.entries.some(e => e.fqn === action.fqn && e.state !== 'gone')) { log('relaunch-skipped', {...who, reason: 'stage is back before relaunch'}); return; }
+    const args = ['--agent', action.agent, '--in', 'host', '--cwd', action.cwd, '--name', action.name, '--resume', action.sessionId, '--prompt', 'none',
+      ...(action.profileId ? ['--profile', action.profileId] : []), '--account', accountOf(target, deps.env)];
+    try { await deps.fleet.spawn(args); log('relaunched', {...who, args}); }
+    catch (e) { log('relaunch-error', {...who, error: (e as Error).message}); }
+    return;
+  }
+
+  try { await deps.fleet.notify({title: action.title, body: action.body, key: action.key}); log('notified', {...who, key: action.key}); }
+  catch (e) { log('notify-error', {...who, error: (e as Error).message}); }
+}
+
+/** The session's entry in a fresh one-fqn read; undefined when the read fails or the fqn is not in it. */
+async function readEntry(deps: WatchdogDeps, fqn: string): Promise<StateEntry | undefined> {
+  const r = await deps.fleet.state([fqn]).catch(() => undefined);
+  return r?.entries.find(e => e.fqn === fqn);
 }

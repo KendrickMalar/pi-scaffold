@@ -89,7 +89,7 @@ test('a pending item becomes in_progress with a claim bound to the real operatio
   assert.deepEqual(b.stopConditions, [...RESEARCH_STOP_CONDITIONS]);
   assert.ok(gh.count('gh_issue_get') >= 2 && gh.calls.map(c => c.name).lastIndexOf('gh_issue_get') > gh.calls.findIndex(c => c.name === 'gh_issue_edit_if_current'), 'read back after the edit');
   assert.equal(edits(gh), 1);
-  onlyGhCalls(gh); assert.equal(out.herdrCalls, 0);
+  onlyGhCalls(gh); assert.equal(out.kecOrbToolCalls, 0);
 });
 
 test('Q/REQ/AC/D, other research and outside bytes are kept; specBaseDigest and specDigest do not change', async t => {

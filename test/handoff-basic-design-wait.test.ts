@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHarness, loadToolModule, type Scenario} from './helpers/harness.js';
 import {FakeDeterministicGh} from './helpers/fake-deterministic-gh.js';
-import {FakeHerdr} from './helpers/fake-herdr.js';
+import {argValue, createFakeKecOrbTool, envArg, type FakeKecOrbTool} from './helpers/fake-kec-orb-tool.js';
 import {renderEpicBlock} from '../src/core/epic-render.js';
 import {parseIssueBody} from '../src/core/body-codec.js';
 import {sha256Text} from '../src/core/digests.js';
@@ -15,7 +15,6 @@ import {populatedDoc, OPERATION_ID} from './helpers/docs.js';
 
 const policy: OwnerPolicy = {version: 1, repos: {'example/demo': {authMode: 'file-backed', models: []}}};
 const profile = (id = 'developer', instructions = '開発用（架空）') => ({type: 'custom', customType: 'startup-profile-state', data: {version: 1, id, label: id, instructions}});
-const environment = {HERDR_ENV: '1', HERDR_WORKSPACE_ID: 'w9', HERDR_PANE_ID: 'w9:pA', HERDR_SOCKET_PATH: '/synthetic/herdr.sock'};
 const TOOLS = ['gh_capabilities', 'gh_issue_get', 'gh_issue_edit_if_current', 'gh_issue_labels_if_current', 'scaffold_handoff_basic_design'];
 const LABELS = ['Type: Scaffold', 'Scope: Epic', 'Stage: Specification'];
 
@@ -34,27 +33,30 @@ function world(labels = LABELS, blockedBy: (number | string)[] = []) {
 }
 const docOf = (gh: FakeDeterministicGh) => (parseIssueBody(gh.issues.get(10)!.body) as {ok: true; value: {doc: EpicDocV1}}).value.doc;
 const params = (gh: FakeDeterministicGh) => ({repo: 'example/demo', epicIssue: 10, operationId: OPERATION_ID, expectedRevision: docOf(gh).revision, expectedBodySha256: sha256Text(gh.issues.get(10)!.body)});
+const fqnOf = (args: readonly string[]) => `sovereign.test-mac.host.${argValue(args, '--name')}`;
 async function harness(t: {after(fn: () => Promise<void>): void}, gh: FakeDeterministicGh, opts: {holdTurn?: boolean} = {}, scenario: Scenario = {}) {
   const {createTool} = await loadToolModule('extensions/tools/handoff-basic-design.ts');
-  const herdr = new FakeHerdr();
+  const tool = createFakeKecOrbTool();
   let agentDir = '';
   let packetPath = '';
-  let prompt = '';
-  herdr.onPaneRun = async (_pane, command) => {
-    packetPath = /--scaffold-handoff '([^']+)'/.exec(command)![1]!;
+  // The spawned session: accepts the packet on spawn, and starts its turn on the stdin prompt unless holdTurn.
+  tool.onSpawn = async (args, stdin) => {
+    packetPath = envArg(args, 'SCAFFOLD_HANDOFF')!;
+    tool.spawnResults.push({fqn: fqnOf(args)});
     const r = await acceptStartupPacket({packetPath, agentDir, cwd: '/synthetic/repo', sessionId: 'design-session', sessionEntries: [profile()], toolNames: TOOLS, policy});
     assert.ok(r.ok, JSON.stringify(r));
+    // holdTurn: the new session stays silent after the prompt, so the first call pauses after the stage commit.
+    if (!opts.holdTurn) await recordTurnStarted({packetPath, agentDir, sessionId: 'design-session', prompt: stdin ?? ''});
   };
-  // holdTurn: the new session stays silent after the prompt, so the first call pauses after the stage commit.
-  herdr.onPrompt = async (_pane, text) => { prompt = text; if (!opts.holdTurn) await startTurn(); };
-  const startTurn = () => recordTurnStarted({packetPath, agentDir, sessionId: 'design-session', prompt});
-  const h = await createHarness(createTool, {scenario: {gh, herdr, policy, sessionEntries: [profile()], environment, tools: TOOLS, waitMs: opts.holdTurn ? 60 : 300, pollMs: 10, defaultParams: params(gh), ...scenario}});
+  const startTurn = (prompt = tool.calls.filter(c => c.method === 'spawn').at(-1) as {stdin?: string} | undefined) =>
+    recordTurnStarted({packetPath, agentDir, sessionId: 'design-session', prompt: prompt?.stdin ?? ''});
+  const h = await createHarness(createTool, {scenario: {gh, kecOrbTool: tool, policy, sessionEntries: [profile()], tools: TOOLS, waitMs: opts.holdTurn ? 60 : 300, pollMs: 10, defaultParams: params(gh), ...scenario}});
   agentDir = h.agentDir;
   t.after(h.dispose);
-  return {h, herdr, startTurn};
+  return {h, tool, startTurn};
 }
-const noLaunch = (herdr: FakeHerdr, gh: FakeDeterministicGh) => {
-  assert.equal(herdr.tabCreates, 0); assert.equal(herdr.count('paneRun'), 0); assert.equal(herdr.count('agentPrompt'), 0);
+const noLaunch = (tool: FakeKecOrbTool, gh: FakeDeterministicGh) => {
+  assert.equal(tool.count('spawn'), 0);
   assert.equal(gh.conditionalChanges.length, 0, 'no Stage/body change');
   assert.equal(gh.writes, 0, 'nothing written');
 };
@@ -62,20 +64,20 @@ const blocker = (repo: string, number: number, state: 'open' | 'closed', labels:
 
 test('a Epic labelled scaffold:plan-pending is not handed off (PLAN_PENDING)', async t => {
   const gh = world([...LABELS, 'Scaffold:Plan-Pending']);
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
   assert.equal(out.r.problems[0]!.code, 'PLAN_PENDING', JSON.stringify(out.r.problems));
   assert.equal(out.confirmCalls, 0);
   assert.equal(docOf(gh).stage, 'specification');
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 });
 
 test('an open Epic blocker stops the handoff (EPIC_WAITING) and names it', async t => {
   const gh = world();
   // A same-repo URL in another letter case is still this repo.
   gh.overrides.set('gh_dependencies_list', () => FakeDeterministicGh.ok([blocker('Example/Demo', 20, 'open', ['Type: Scaffold', 'Scope: Epic']), blocker('example/demo', 21, 'open', ['Scope: Epic']), blocker('example/demo', 22, 'closed', ['Scope: Epic'])]));
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
   assert.equal(out.r.problems[0]!.code, 'EPIC_WAITING', JSON.stringify(out.r.problems));
@@ -84,7 +86,7 @@ test('an open Epic blocker stops the handoff (EPIC_WAITING) and names it', async
   assert.doesNotMatch(out.r.problems[0]!.message, /#22\b/);
   assert.equal(out.confirmCalls, 0);
   assert.equal(docOf(gh).stage, 'specification');
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 });
 
 test('a closed Epic blocker, a Feature blocker and a cross-repo blocker do not stop the handoff', async t => {
@@ -103,7 +105,7 @@ test('a closed Epic blocker, a Feature blocker and a cross-repo blocker do not s
 
 test('a resumed handoff this journal committed is not stopped by the gate', async t => {
   const gh = world();
-  const {h, herdr, startTurn} = await harness(t, gh, {holdTurn: true});
+  const {h, tool, startTurn} = await harness(t, gh, {holdTurn: true});
   const first = await h.invoke();
   assert.equal(first.r.status, 'partial', JSON.stringify(first.r.problems));
   assert.equal(docOf(gh).stage, 'basic-design', 'the first call committed the stage');
@@ -114,27 +116,27 @@ test('a resumed handoff this journal committed is not stopped by the gate', asyn
   await startTurn();
   const second = await h.invoke();
   assert.equal(second.r.status, 'applied', JSON.stringify(second.r.problems));
-  assert.equal(herdr.tabCreates, 1);
+  assert.equal(tool.count('spawn'), 1);
 });
 
 test('an unreadable dependency list blocks with the read problem, nothing written', async t => {
   const gh = world();
   gh.overrides.set('gh_dependencies_list', () => FakeDeterministicGh.err('rejected', 'GITHUB_READ'));
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked', JSON.stringify(out.r));
   assert.ok(out.r.problems.some(p => p.code === 'GITHUB_READ'), JSON.stringify(out.r.problems));
   assert.ok(out.r.problems.some(p => p.code === 'DEPENDENCIES_UNREADABLE'), JSON.stringify(out.r.problems));
   assert.equal(out.confirmCalls, 0);
   assert.equal(docOf(gh).stage, 'specification');
-  noLaunch(herdr, gh);
+  noLaunch(tool, gh);
 });
 
 test('a missing gh_dependencies_list capability stops before the approval is asked', async t => {
   const gh = world(); gh.operations = gh.operations.filter(o => o !== 'gh_dependencies_list');
-  const {h, herdr} = await harness(t, gh);
+  const {h, tool} = await harness(t, gh);
   const out = await h.invoke();
   assert.equal(out.r.status, 'blocked');
   assert.ok(out.r.problems.some(p => p.code === 'CAPABILITY_MISSING' && p.path === 'gh_dependencies_list'), JSON.stringify(out.r.problems));
-  assert.equal(out.confirmCalls, 0); noLaunch(herdr, gh);
+  assert.equal(out.confirmCalls, 0); noLaunch(tool, gh);
 });

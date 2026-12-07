@@ -11,7 +11,7 @@ import {resolveAgentDecisionStage, type AcceptedHandoff} from './agent-decision.
 import {deriveRepoContext, resolveAgentDir, resolveScaffoldDir} from './repo-context.js';
 import {DeterministicGhBridge, type ToolExecutor} from '../ports/deterministic-gh.js';
 import {createGitReader, type GitReader} from '../ports/git-read.js';
-import {createHerdrCli, type HerdrPort} from '../handoff/herdr-client.js';
+import {createKecOrbToolClient, type KecOrbToolPort} from '../handoff/kec-orb-tool-client.js';
 import type {WatchEntry} from '../watch/decide.js';
 
 export interface ToolEnv {
@@ -32,9 +32,10 @@ export interface ToolEnv {
 }
 export interface ScaffoldRuntime {
   scope: RuntimeScope; agentDir: string; scaffoldDir: string; git: GitReader; timeoutMs?: number;
-  /** Process environment (HERDR_*, PI_SUBAGENT_CHILD); tests inject a synthetic one. */
+  /** Process environment (KEC_ORB_*, PI_SUBAGENT_CHILD); tests inject a synthetic one. */
   environment?: () => Record<string, string | undefined>;
-  herdr?: () => HerdrPort;
+  /** The kec-orb-tool port (spawn, state, names, messages). Tests inject a fake; the default runs the real executable. */
+  kecOrbTool?: () => KecOrbToolPort;
   /** Receipt waits: total per call and poll interval. */
   waitMs?: number; pollMs?: number;
   /** Work budget of one tool call; long work pauses as `partial` and resumes with the same operationId. */
@@ -61,7 +62,7 @@ export function createRuntime(options: Partial<ScaffoldRuntime> & {env?: Record<
     ...(options.budgetMs !== undefined ? {budgetMs: options.budgetMs} : {}),
     ...(options.now !== undefined ? {now: options.now} : {}),
     ...(options.watch ? {watch: options.watch} : {}),
-    ...(options.environment ? {environment: options.environment} : {}), ...(options.herdr ? {herdr: options.herdr} : {}),
+    ...(options.environment ? {environment: options.environment} : {}), ...(options.kecOrbTool ? {kecOrbTool: options.kecOrbTool} : {}),
     ...(options.waitMs !== undefined ? {waitMs: options.waitMs} : {}), ...(options.pollMs !== undefined ? {pollMs: options.pollMs} : {}),
   };
 }
@@ -116,6 +117,6 @@ export class ToolCall {
     return !!(o.policy || o.agentStage);
   }
   environment(): Record<string, string | undefined> { return this.runtime.environment ? this.runtime.environment() : process.env; }
-  herdr(): HerdrPort { const env = this.environment(); return this.runtime.herdr ? this.runtime.herdr() : createHerdrCli({...(env.HERDR_BIN_PATH ? {bin: env.HERDR_BIN_PATH} : {}), ...(env.HERDR_SOCKET_PATH ? {socketPath: env.HERDR_SOCKET_PATH} : {}), caller: env}); }
+  kecOrbTool(): KecOrbToolPort { return this.runtime.kecOrbTool ? this.runtime.kecOrbTool() : createKecOrbToolClient({env: this.environment()}); }
   journal(context: RepoContext): OperationJournal { return new OperationJournal({root: this.namespaceRoot, workflowStateRoot: context.workflowStateRoot}); }
 }

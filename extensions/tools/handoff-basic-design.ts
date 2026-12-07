@@ -11,7 +11,7 @@ export function createTool(runtime: ScaffoldRuntime) {
     description: 'Hand a specification-stage Epic to a NEW Pi session for basic design. Requires a complete specification (purpose, original request, '
       + 'requirements each covered by acceptance criteria, constraints/outOfScope confirmed ([] = none), required questions answered, no open conflict, '
       + 'all research resolved) and a parent-TUI approval of exactly this specification (headless sessions may only reference an existing approval; '
-      + 'public "approved" text or decision records are not approvals). Then uses the shared handoff (#5): new Herdr tab, Stage: BasicDesign committed '
+      + 'public "approved" text or decision records are not approvals). Then uses the shared handoff (#5): new kec-orb-tool child session (spawn), Stage: BasicDesign committed '
       + 'only after the new session confirms, applied only when it starts its turn. Does not create the basic design.',
     parameters: Type.Object({...mutationInputFields}, {additionalProperties: false}),
     executionMode: 'sequential', readOnly: false,
