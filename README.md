@@ -1,3 +1,6 @@
+> **移転しました（2026-12-10）**: このリポジトリの正本は [KendrickMalar/KunoEnvCore の `packages/deterministic-scaffold/`](https://github.com/KendrickMalar/KunoEnvCore/tree/main/packages/deterministic-scaffold) に移りました（Epic KendrickMalar/KunoEnvCore#1742。履歴ごと取り込み済み）。
+> ここはアーカイブ予定の古い置き場です。変更・Issue は KunoEnvCore で行ってください。
+
 # deterministic-scaffold
 
 [Pi](https://github.com/earendil-works/pi)のScaffold開発フローを、AIが呼び出せる18個の個別ツールとして提供する拡張です。GitHubの操作はすべて[deterministic-gh](https://github.com/KendrickMalar/deterministic-gh)の公開ツール経由で行います。
